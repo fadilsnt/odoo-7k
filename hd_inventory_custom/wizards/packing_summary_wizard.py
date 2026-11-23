@@ -574,10 +574,11 @@ class PackingSummaryWizard(models.TransientModel):
 
                 UNION ALL
                 -- SALDO AWAL : forecasted qty sebelum tanggal awal filter
+                -- FIX: barang KELUAR yang masih menunggu (qty reserved/done = 0) tidak mengurangi saldo
                 SELECT 'OPEN', sm.product_id, sm.product_uom, NULL,
                     SUM(CASE WHEN sm.location_dest_id IN (SELECT id FROM wh_loc)
                         THEN COALESCE(NULLIF(sm.quantity, 0), sm.product_uom_qty)
-                        ELSE -COALESCE(NULLIF(sm.quantity, 0), sm.product_uom_qty) END), 0, NULL, NULL
+                        ELSE -COALESCE(sm.quantity, 0) END), 0, NULL, NULL
                 FROM stock_move sm
                 WHERE sm.state IN ('waiting', 'confirmed', 'partially_available', 'assigned', 'done')
                     AND sm.date::date < %(start_date)s
@@ -649,6 +650,17 @@ class PackingSummaryWizard(models.TransientModel):
             # SALDO AKHIR = (MUTASI M + REPACK M + PACKING) - (MUTASI K + REPACK K + KELUAR), ditambah saldo awal
             saldo = item['open'] + item['mut_m'] + item['rep_m'] + packing - item['mut_k'] - item['rep_k'] - total_k
 
+            nums = [item['open']] \
+                + [item[x].get(d, 0) for d in days for x in ('m', 'k')] \
+                + [item['mut_m'], item['mut_k'], item['rep_m'], item['rep_k'], packing, total_k, saldo, packing * weight]
+
+            # FIX: lewati baris yang seluruh angkanya nol
+            if not any(nums):
+                continue
+            # FIX: grade CL tanpa saldo awal tidak ditampilkan
+            if (grade or '').strip().upper() == 'CL' and not item['open']:
+                continue
+
             block = blocks.setdefault(title, {'weight': 1e9, 'grades': {}})
             block['weight'] = min(block['weight'], float(p['box_weight'] or 0) or 1e9)
             block['grades'].setdefault(grade, {
@@ -658,9 +670,7 @@ class PackingSummaryWizard(models.TransientModel):
                 'weight': weight,
                 'tonase': tonase,
                 'tonase_packing': packing * tonase,
-                'nums': [item['open']]
-                        + [item[x].get(d, 0) for d in days for x in ('m', 'k')]
-                        + [item['mut_m'], item['mut_k'], item['rep_m'], item['rep_k'], packing, total_k, saldo, packing * weight],
+                'nums': nums,
             })
 
         return {
@@ -722,17 +732,21 @@ class PackingSummaryWizard(models.TransientModel):
             ),
 
             mv AS (
-                -- M : penerimaan
+                -- M : masuk
                 SELECT 'M' AS kind, product_id, day, SUM(qty) AS qty
                 FROM pm
-                WHERE code = 'incoming' AND dest IN (SELECT id FROM wh_loc)
+                WHERE code IN ('incoming', 'outgoing')
+                    AND dest IN (SELECT id FROM wh_loc)
+                    AND src NOT IN (SELECT id FROM wh_loc)
                 GROUP BY product_id, day
 
                 UNION ALL
-                -- K : pengiriman
+                -- K : keluar
                 SELECT 'K', product_id, day, SUM(qty)
                 FROM pm
-                WHERE code = 'outgoing' AND src IN (SELECT id FROM wh_loc)
+                WHERE code IN ('incoming', 'outgoing')
+                    AND src IN (SELECT id FROM wh_loc)
+                    AND dest NOT IN (SELECT id FROM wh_loc)
                 GROUP BY product_id, day
 
                 UNION ALL
@@ -1313,14 +1327,14 @@ class PackingSummaryWizard(models.TransientModel):
             header_table = fmt(bold=1, align='center', border=1)
             content_left = fmt(align='left', border=1)
             content_center = fmt(align='center', border=1)
-            decimal_center = fmt(align='center', num_format='#,##0.00', border=1)
-            number_right = fmt(align='right', num_format='#,##0.0', border=1)
+            decimal_center = fmt(align='center', num_format='#,##0.00;-#,##0.00;"-"', border=1)
+            number_right = fmt(align='right', num_format='#,##0.0;-#,##0.0;"-"', border=1)
             footer_center = fmt(bold=1, align='center', border=1)
-            number_center_bold = fmt(bold=1, align='center', num_format='#,##0.0', border=1)
-            number_right_bold = fmt(bold=1, align='right', num_format='#,##0.0', border=1)
-            integer_right_bold = fmt(bold=1, align='right', num_format='#,##0', border=1)
-            qty_right = fmt(align='right', num_format='#,##0;-#,##0;', border=1)
-            qty_right_bold = fmt(bold=1, align='right', num_format='#,##0;-#,##0;', border=1)
+            number_center_bold = fmt(bold=1, align='center', num_format='#,##0.0;-#,##0.0;"-"', border=1)
+            number_right_bold = fmt(bold=1, align='right', num_format='#,##0.0;-#,##0.0;"-"', border=1)
+            integer_right_bold = fmt(bold=1, align='right', num_format='#,##0;-#,##0;"-"', border=1)
+            qty_right = fmt(align='right', num_format='#,##0;-#,##0;"-"', border=1)
+            qty_right_bold = fmt(bold=1, align='right', num_format='#,##0;-#,##0;"-"', border=1)
             sum_rows = lambda rows: [sum(col) for col in zip(*[row['nums'] for row in rows])]
 
             for index, warehouse in enumerate(warehouse_ids.sorted(lambda w: (w.sequence, w.id))):
@@ -1477,10 +1491,10 @@ class PackingSummaryWizard(models.TransientModel):
             header_table = fmt(bold=1, align='center', border=1)
             content_left = fmt(align='left', border=1)
             content_center = fmt(align='center', border=1)
-            decimal_center = fmt(align='center', num_format='#,##0.00', border=1)
+            decimal_center = fmt(align='center', num_format='#,##0.00;-#,##0.00;"-"', border=1)
             footer_center = fmt(bold=1, align='center', border=1)
-            qty_right = fmt(align='right', num_format='#,##0;-#,##0;', border=1)
-            qty_right_bold = fmt(bold=1, align='right', num_format='#,##0;-#,##0;', border=1)
+            qty_right = fmt(align='right', num_format='#,##0;-#,##0;"-"', border=1)
+            qty_right_bold = fmt(bold=1, align='right', num_format='#,##0;-#,##0;"-"', border=1)
             sum_rows = lambda rows: [sum(col) for col in zip(*[row['nums'] for row in rows])]
 
             transit_warehouses = warehouse_ids
