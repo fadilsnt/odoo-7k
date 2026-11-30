@@ -197,6 +197,7 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                 AND sp.state IN ('confirmed', 'assigned', 'done')
                 AND sm.repack_line_id IS NULL
                 AND sm.repack_output_id IS NULL
+                AND sm.opname_line_id IS NULL
                 {warehouse_filter}
                 GROUP BY 
                     sw.name,
@@ -443,17 +444,11 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
     
     def _get_repack_data(self, report_date, warehouse_id=None):
         if isinstance(report_date, str):
-            report_date = datetime.strptime(report_date, "%Y-%m-%d")
+            report_date = datetime.strptime(report_date, "%Y-%m-%d").date()
+        elif isinstance(report_date, datetime):
+            report_date = report_date.date()
 
-        date_from = report_date
-        date_to = report_date + timedelta(days=1)
-
-        params = {
-            'date_from': date_from,
-            'date_to': date_to,
-        }
-
-        _logger.warning("PARAMS: %s", params)
+        params = {'report_date': report_date}
 
         warehouse_filter = ""
         if warehouse_id:
@@ -462,14 +457,27 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
 
         query = f"""
             WITH bongkar AS (
-                SELECT 
-                    pt_a.name->>'id_ID' AS product,
+                SELECT
+                    COALESCE(pt_a.name->>'id_ID', pt_a.name->>'en_US') AS product,
+                    COALESCE(g.grade, '') AS grade,
+                    COALESCE(g.grade_sequence, 9999) AS grade_sequence,
                     uu.name->>'id_ID' AS uom,
                     SUM(srl.qty_a) AS qty
                 FROM stock_repack_line srl
                 LEFT JOIN product_product pp_a ON srl.product_a_id = pp_a.id
                 LEFT JOIN product_template pt_a ON pp_a.product_tmpl_id = pt_a.id
                 LEFT JOIN uom_uom uu ON pt_a.uom_id = uu.id
+                LEFT JOIN LATERAL (
+                    SELECT
+                        MAX(COALESCE(pav.name->>'id_ID', pav.name->>'en_US')) AS grade,
+                        MAX(pav.sequence) AS grade_sequence
+                    FROM product_variant_combination pvc
+                        JOIN product_template_attribute_value ptav ON ptav.id = pvc.product_template_attribute_value_id
+                        JOIN product_attribute pa ON pa.id = ptav.attribute_id
+                        JOIN product_attribute_value pav ON pav.id = ptav.product_attribute_value_id
+                    WHERE pvc.product_product_id = pp_a.id
+                        AND UPPER(COALESCE(pa.name->>'id_ID', pa.name->>'en_US')) = 'GRADE'
+                ) g ON TRUE
 
                 LEFT JOIN stock_picking sp ON srl.picking_id = sp.id
                 LEFT JOIN stock_location sl ON sp.location_dest_id = sl.id
@@ -479,17 +487,19 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                         OR sl.parent_path LIKE '%%/' || sw.view_location_id || '/%%'
                     )
 
-                WHERE 
-                    sp.scheduled_date >= %(date_from)s
-                    AND sp.scheduled_date < %(date_to)s
+                WHERE
+                    sp.scheduled_date::date = %(report_date)s
+                    AND sp.state IN ('confirmed', 'assigned', 'done')
                     {warehouse_filter}
 
-                GROUP BY pt_a.name->>'id_ID', uu.name->>'id_ID'
+                GROUP BY COALESCE(pt_a.name->>'id_ID', pt_a.name->>'en_US'), g.grade, g.grade_sequence, uu.name->>'id_ID'
             ),
 
             menjadi AS (
-                SELECT 
-                    pt_b.name->>'id_ID' AS product,
+                SELECT
+                    COALESCE(pt_b.name->>'id_ID', pt_b.name->>'en_US') AS product,
+                    COALESCE(g.grade, '') AS grade,
+                    COALESCE(g.grade_sequence, 9999) AS grade_sequence,
                     uu.name->>'id_ID' AS uom,
                     SUM(sro.qty_b) AS qty
                 FROM stock_repack_output sro
@@ -497,6 +507,17 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                 LEFT JOIN product_product pp_b ON sro.product_b_id = pp_b.id
                 LEFT JOIN product_template pt_b ON pp_b.product_tmpl_id = pt_b.id
                 LEFT JOIN uom_uom uu ON pt_b.uom_id = uu.id
+                LEFT JOIN LATERAL (
+                    SELECT
+                        MAX(COALESCE(pav.name->>'id_ID', pav.name->>'en_US')) AS grade,
+                        MAX(pav.sequence) AS grade_sequence
+                    FROM product_variant_combination pvc
+                        JOIN product_template_attribute_value ptav ON ptav.id = pvc.product_template_attribute_value_id
+                        JOIN product_attribute pa ON pa.id = ptav.attribute_id
+                        JOIN product_attribute_value pav ON pav.id = ptav.product_attribute_value_id
+                    WHERE pvc.product_product_id = pp_b.id
+                        AND UPPER(COALESCE(pa.name->>'id_ID', pa.name->>'en_US')) = 'GRADE'
+                ) g ON TRUE
 
                 LEFT JOIN stock_picking sp ON srl.picking_id = sp.id
                 LEFT JOIN stock_location sl ON sp.location_dest_id = sl.id
@@ -506,31 +527,43 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                         OR sl.parent_path LIKE '%%/' || sw.view_location_id || '/%%'
                     )
 
-                WHERE 
-                    sp.scheduled_date >= %(date_from)s
-                    AND sp.scheduled_date < %(date_to)s
+                WHERE
+                    sp.scheduled_date::date = %(report_date)s
+                    AND sp.state IN ('confirmed', 'assigned', 'done')
                     {warehouse_filter}
 
-                GROUP BY pt_b.name->>'id_ID', uu.name->>'id_ID'
+                GROUP BY COALESCE(pt_b.name->>'id_ID', pt_b.name->>'en_US'), g.grade, g.grade_sequence, uu.name->>'id_ID'
             )
 
             SELECT
-                'BONGKAR: ' || COALESCE(
+                'BONGKAR : ' || COALESCE(
                     (
                         SELECT string_agg(
-                            b.product || ': ' || (CASE WHEN b.qty = trunc(b.qty) THEN trunc(b.qty)::bigint::text ELSE b.qty::text END) || ' ' || COALESCE(b.uom, ''),
-                            ' + '
+                            (CASE
+                                WHEN b.grade = '' OR UPPER(TRIM(b.product)) = UPPER(b.grade) THEN TRIM(b.product)
+                                ELSE TRIM(b.product || ' ' || b.grade)
+                             END)
+                            || ' : '
+                            || (CASE WHEN b.qty = trunc(b.qty) THEN trunc(b.qty)::bigint::text ELSE b.qty::text END)
+                            || ' ' || COALESCE(b.uom, ''),
+                            ', ' ORDER BY b.product, b.grade_sequence, b.grade
                         )
                         FROM bongkar b
                     ),
                     '-'
                 ) AS bongkar,
 
-                'MENJADI: ' || COALESCE(
+                'MENJADI : ' || COALESCE(
                     (
                         SELECT string_agg(
-                            m.product || ': ' || (CASE WHEN m.qty = trunc(m.qty) THEN trunc(m.qty)::bigint::text ELSE m.qty::text END) || ' ' || COALESCE(m.uom, ''),
-                            ' + '
+                            (CASE
+                                WHEN m.grade = '' OR UPPER(TRIM(m.product)) = UPPER(m.grade) THEN TRIM(m.product)
+                                ELSE TRIM(m.product || ' ' || m.grade)
+                             END)
+                            || ' : '
+                            || (CASE WHEN m.qty = trunc(m.qty) THEN trunc(m.qty)::bigint::text ELSE m.qty::text END)
+                            || ' ' || COALESCE(m.uom, ''),
+                            ', ' ORDER BY m.product, m.grade_sequence, m.grade
                         )
                         FROM menjadi m
                     ),
@@ -540,7 +573,6 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
 
         self.env.cr.execute(query, params)
         return self.env.cr.fetchall()
-
 
     def generate_xlsx_report(self, workbook, data, wizard):
         report_date = data.get('date')
@@ -1196,11 +1228,11 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             # if repack_data:
             #     bongkar, menjadi = repack_data[0]
 
-            #     if bongkar != "BONGKAR: -":
+            #     if bongkar != "BONGKAR : -":
             #         sheet.merge_range(footer_row, 0, footer_row, last_col, bongkar)
             #         footer_row += 1
 
-            #     if menjadi != "MENJADI: -":
+            #     if menjadi != "MENJADI : -":
             #         sheet.merge_range(footer_row, 0, footer_row, last_col, menjadi)
             #         footer_row += 1
             
@@ -1603,11 +1635,11 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             if repack_data:
                 bongkar, menjadi = repack_data[0]
 
-                if bongkar != "BONGKAR: -":
+                if bongkar != "BONGKAR : -":
                     sheet.write(side_row, side_col, bongkar, fmt_repack)
                     side_row += 1
 
-                if menjadi != "MENJADI: -":
+                if menjadi != "MENJADI : -":
                     sheet.write(side_row, side_col, menjadi, fmt_repack)
                     side_row += 1
 

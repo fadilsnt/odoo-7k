@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    
+    <record id="view_picking_form_opname" model="ir.ui.view">
+        <field name="name">stock.picking.form.opname</field>
+        <field name="model">stock.picking</field>
+        <field name="inherit_id" ref="repack_stock.view_picking_form_repack_tree"/>
+        <field name="arch" type="xml">
+            <xpath expr="//sheet/notebook" position="inside">
+                <page string="Opname" name="opname">
+                    <!-- <button name="action_opname_refresh_stock" type="object"
+                            string="Refresh Stok" class="btn-secondary mb-2"
+                            invisible="state in ('done', 'cancel')"/> -->
+                    <field name="opname_line_ids" nolabel="1"
+                           readonly="state in ('done', 'cancel')">
+                        <list editable="bottom" decoration-danger="selisih &lt; 0">
+                            <field name="product_id"/>
+                            <field name="product_uom_category_id" column_invisible="1"/>
+                            <field name="product_uom_id"/>
+                            <field name="stock_qty" readonly="1"/>
+                            <field name="opname_qty"/>
+                            <field name="selisih" column_invisible="1"/>
+                            <field name="selisih_display" string="Selisih"/>
+                            <field name="notes"/>
+                            <field name="move_state" string="Status Move" widget="badge" optional="hide"/>
+                        </list>
+                    </field>
+                </page>
+            </xpath>
+        </field>
+    </record>
+
+    
+    <record id="stock_move_view_tree_inherit_opname" model="ir.ui.view">
+        <field name="name">stock.move.view.tree.inherit.opname</field>
+        <field name="model">stock.move</field>
+        <field name="inherit_id" ref="stock.view_move_tree"/>
+        <field name="arch" type="xml">
+            <xpath expr="//field[@name='product_uom']" position="after">
+                <field name="is_opname" optional="hide"/>
+            </xpath>
+        </field>
+    </record>
+
+    <record id="stock_move_view_search_inherit_opname" model="ir.ui.view">
+        <field name="name">stock.move.view.search.inherit.opname</field>
+        <field name="model">stock.move</field>
+        <field name="inherit_id" ref="stock.view_move_search"/>
+        <field name="arch" type="xml">
+            <xpath expr="//search" position="inside">
+                <filter string="Hasil Opname" name="is_opname" domain="[('is_opname', '=', True)]"/>
+                <filter string="Bukan Opname" name="not_opname" domain="[('is_opname', '=', False)]"/>
+            </xpath>
+        </field>
+    </record>
+</odoo>

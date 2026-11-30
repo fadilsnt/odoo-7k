@@ -186,6 +186,7 @@ class PackingSummaryWizard(models.TransientModel):
                     AND sp.state IN ('confirmed','assigned','done')
                     AND sm.repack_line_id IS NULL
                     AND sm.repack_output_id IS NULL
+                    AND sm.opname_line_id IS NULL
                     {warehouse_filter}
 
                 GROUP BY
@@ -419,14 +420,18 @@ class PackingSummaryWizard(models.TransientModel):
                     'boxes': {},
                 }
                 if not ungroup:
-                    item['_tonase_values'] = set()
+                    item['_tonase_wsum'] = 0.0
+                    item['_tonase_qty'] = 0.0
                 item_index[key] = item
                 grade_data['items'].append(item)
  
             qty = float(row['qty'] or 0)
             item['qty'] += qty
             if not ungroup:
-                item['_tonase_values'].add(float(row['tonase_asli'] or 0))
+                tonase_row = float(row['tonase_asli'] or 0)
+                if tonase_row:
+                    item['_tonase_wsum'] += qty * tonase_row
+                    item['_tonase_qty'] += qty
  
             box_label = self._clean_box_label(row['box_label'])
             box = item['boxes'].setdefault(box_label.upper(), {'label': box_label, 'qty': 0})
@@ -436,13 +441,9 @@ class PackingSummaryWizard(models.TransientModel):
             for warehouse_data in result.values():
                 for grade_data in warehouse_data['grades'].values():
                     for item in grade_data['items']:
-                        values = item.pop('_tonase_values')
-                        filled = [v for v in values if v]
-                        item['tonase_asli'] = sum(filled) / len(filled) if filled else 0.0
-
-                    # grade_data['items'].sort(
-                    #     key=lambda it: float(it['weight_per_product_attribute'] or 0)
-                    # )
+                        wsum = item.pop('_tonase_wsum')
+                        wqty = item.pop('_tonase_qty')
+                        item['tonase_asli'] = (wsum / wqty) if wqty else 0.0
  
         try:
             pretty_json = json.dumps(result, indent=2, ensure_ascii=False, default=str)
@@ -501,6 +502,23 @@ class PackingSummaryWizard(models.TransientModel):
                     AND sm.state <> 'cancel'
                     AND sm.repack_line_id IS NULL
                     AND sm.repack_output_id IS NULL
+                    AND sm.opname_line_id IS NULL
+            ),
+
+            om AS (
+                -- move hasil OPNAME (dikeluarkan dari pm, dimasukkan ke breakdown LAIN-LAIN)
+                SELECT
+                    sm.product_id,
+                    sm.product_uom AS uom_id,
+                    sm.location_id AS src,
+                    sm.location_dest_id AS dest,
+                    COALESCE(NULLIF(sm.quantity, 0), sm.product_uom_qty) AS qty
+                FROM stock_move sm
+                    JOIN stock_picking sp ON sp.id = sm.picking_id
+                WHERE sp.scheduled_date::date BETWEEN %(start_date)s AND %(end_date)s
+                    AND sp.state IN ('confirmed', 'assigned', 'done')
+                    AND sm.state <> 'cancel'
+                    AND (sm.is_opname OR sm.opname_line_id IS NOT NULL)
             ),
 
             mv AS (
@@ -573,12 +591,19 @@ class PackingSummaryWizard(models.TransientModel):
                 GROUP BY sro.product_b_id, COALESCE(smu.uom_id, pt.uom_id)
 
                 UNION ALL
+                -- OPNAME : M = opname lebih (stok naik), K = opname kurang (stok turun)
+                SELECT CASE WHEN dest IN (SELECT id FROM wh_loc) THEN 'OPN_M' ELSE 'OPN_K' END, product_id, uom_id, NULL, SUM(qty), 0, NULL, NULL
+                FROM om
+                WHERE (src IN (SELECT id FROM wh_loc)) <> (dest IN (SELECT id FROM wh_loc))
+                GROUP BY 1, product_id, uom_id
+
+                UNION ALL
                 -- SALDO AWAL : forecasted qty sebelum tanggal awal filter
-                -- FIX: barang KELUAR yang masih menunggu (qty reserved/done = 0) tidak mengurangi saldo
                 SELECT 'OPEN', sm.product_id, sm.product_uom, NULL,
                     SUM(CASE WHEN sm.location_dest_id IN (SELECT id FROM wh_loc)
                         THEN COALESCE(NULLIF(sm.quantity, 0), sm.product_uom_qty)
-                        ELSE -COALESCE(sm.quantity, 0) END), 0, NULL, NULL
+                        ELSE -COALESCE(NULLIF(sm.quantity, 0), sm.product_uom_qty) END),
+                    0, NULL, NULL
                 FROM stock_move sm
                 WHERE sm.state IN ('waiting', 'confirmed', 'partially_available', 'assigned', 'done')
                     AND sm.date::date < %(start_date)s
@@ -618,6 +643,7 @@ class PackingSummaryWizard(models.TransientModel):
             item = items.setdefault((row['product_id'], row['uom_id'], tonase if ungroup and kind == 'PACK' else 0), {
                 'product': row, 'm': defaultdict(float), 'k': defaultdict(float), 'tonase': set(),
                 'open': 0.0, 'rep_m': 0.0, 'rep_k': 0.0, 'mut_m': 0.0, 'mut_k': 0.0,
+                'opn_m': 0.0, 'opn_k': 0.0,
             })
             if kind == 'PACK':
                 item['m'][row['day']] += qty
@@ -645,14 +671,17 @@ class PackingSummaryWizard(models.TransientModel):
 
             weight = float(p['weight'] or 0)
             tonase = sum(item['tonase']) / len(item['tonase']) if item['tonase'] else 0.0
-            # TOTAL PACKING = jumlah seluruh tanggal pada baris (M); TOTAL KELUAR = jumlah seluruh (K)
+            # HASIL PACKING = jumlah seluruh tanggal pada baris (M); STUFFING = jumlah seluruh (K)
             packing, total_k = sum(item['m'].values()), sum(item['k'].values())
-            # SALDO AKHIR = (MUTASI M + REPACK M + PACKING) - (MUTASI K + REPACK K + KELUAR), ditambah saldo awal
-            saldo = item['open'] + item['mut_m'] + item['rep_m'] + packing - item['mut_k'] - item['rep_k'] - total_k
+            # LAIN-LAIN = mutasi antar gudang + hasil opname
+            lain_m = item['mut_m'] + item['opn_m']
+            lain_k = item['mut_k'] + item['opn_k']
+            # SALDO AKHIR = saldo awal + TOTAL MASUK (packing + repack + lain-lain) - TOTAL KELUAR (stuffing + repack + lain-lain)
+            saldo = item['open'] + packing + item['rep_m'] + lain_m - total_k - item['rep_k'] - lain_k
 
             nums = [item['open']] \
                 + [item[x].get(d, 0) for d in days for x in ('m', 'k')] \
-                + [item['mut_m'], item['mut_k'], item['rep_m'], item['rep_k'], packing, total_k, saldo, packing * weight]
+                + [packing, item['rep_m'], lain_m, total_k, item['rep_k'], lain_k, saldo, packing * weight]
 
             # FIX: lewati baris yang seluruh angkanya nol
             if not any(nums):
@@ -1375,14 +1404,15 @@ class PackingSummaryWizard(models.TransientModel):
 
                     col = 4
                     headers = [(str(d.day), ['M', 'K']) for d in days] + [
-                        ('TOTAL MUTASI', ['M', 'K']), ('TOTAL REPACK', ['M', 'K']),
-                        ('TOTAL PACKING', None), ('TOTAL KELUAR', None), ('SALDO AKHIR', None), ('TOTAL TONASE (KG)', None),
+                        ('TOTAL MASUK', ['HASIL PACKING', 'REPACK', 'LAIN-LAIN']),
+                        ('TOTAL KELUAR', ['STUFFING', 'REPACK', 'LAIN-LAIN']),
+                        ('SALDO AKHIR', None), ('TOTAL PACKING (KG)', None),
                     ]
                     for label, subs in headers:
                         if subs:
-                            worksheet.merge_range(i, col, i, col + 1, label, header_table)
+                            worksheet.merge_range(i, col, i, col + len(subs) - 1, label, header_table)
                             worksheet.write_row(i + 1, col, subs, header_table)
-                            col += 2
+                            col += len(subs)
                         else:
                             worksheet.merge_range(i, col, i + 1, col, label, header_table)
                             col += 1

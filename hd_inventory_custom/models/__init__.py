@@ -12,3 +12,4 @@ from . import ir_ui_menu
 from . import stock_picking_type
 from . import stock_quant
 from . import stock_picking_laporan_harian
+from . import stock_picking_opname

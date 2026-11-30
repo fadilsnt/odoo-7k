@@ -27,6 +27,7 @@
         'wizards/packing_summary_wizard.xml',
         'views/product_template_views.xml',
         'views/stock_picking_views.xml',
+        'views/stock_picking_opname_views.xml',
         'views/stock_move_line_inherit_view.xml',
         'views/uom_uom_views.xml',
         'views/purchase_views.xml',

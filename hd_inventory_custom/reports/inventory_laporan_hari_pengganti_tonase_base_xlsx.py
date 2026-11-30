@@ -197,6 +197,7 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                 AND sp.state IN ('confirmed', 'assigned', 'done')
                 AND sm.repack_line_id IS NULL
                 AND sm.repack_output_id IS NULL
+                AND sm.opname_line_id IS NULL
                 {warehouse_filter}
                 GROUP BY 
                     sw.name,
