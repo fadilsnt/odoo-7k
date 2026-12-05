@@ -1,4 +1,8 @@
 # -*- coding: utf-8 -*-
+from datetime import datetime, time
+
+import pytz
+
 from odoo import api, models, fields, _
 from odoo.exceptions import UserError
 from odoo.tools import float_is_zero, float_round
@@ -7,6 +11,8 @@ from odoo.tools.misc import formatLang
 OPNAME_UOM_STOCK_CATEGORIES = ('LOKAL', 'FUEL', 'SCRAP', 'AVALAN')
 
 PENDING_STATES = ('waiting', 'confirmed', 'assigned', 'partially_available')
+
+OPNAME_TZ = 'Asia/Jakarta'
 
 
 class StockOpnameLine(models.Model):
@@ -66,6 +72,14 @@ class StockOpnameLine(models.Model):
             categ = categ.parent_id
         return False
 
+    @api.model
+    def _get_opname_cutoff(self, picking):
+        tz = pytz.timezone(OPNAME_TZ)
+        sched = picking.scheduled_date or fields.Datetime.now()
+        local_day = pytz.UTC.localize(sched).astimezone(tz).date()
+        end_local = tz.localize(datetime.combine(local_day, time.max))
+        return end_local.astimezone(pytz.UTC).replace(tzinfo=None)
+
     def _get_stock_qty(self):
         self.ensure_one()
         picking = self.picking_id
@@ -75,24 +89,32 @@ class StockOpnameLine(models.Model):
             return 0.0
 
         location = picking._get_opname_location()
-        warehouse = picking.picking_type_id.warehouse_id
+        warehouse = picking.picking_type_id.warehouse_id or location.warehouse_id
         if not (location or warehouse):
             return 0.0
 
-        date = picking.scheduled_date or fields.Datetime.now()
-
-        scope = location or warehouse.view_location_id
-        loc_ids = self.env['stock.location'].sudo().search(
-            [('id', 'child_of', scope.id)]).ids
+        date = self._get_opname_cutoff(picking)
 
         if self._is_uom_based_stock(product):
+            if warehouse:
+                loc_ids = self.env['stock.location'].sudo().search([
+                    ('warehouse_id', '=', warehouse.id),
+                    ('usage', '=', 'internal'),
+                ]).ids
+            else:
+                loc_ids = self.env['stock.location'].sudo().search(
+                    [('id', 'child_of', location.id)]).ids
             return self._get_stock_qty_by_uom(picking, product, uom, loc_ids, date)
 
         ctx = {'to_date': date}
-        if location:
-            ctx['location'] = location.id
-        else:
+        if warehouse:
+            scope = warehouse.view_location_id
             ctx['warehouse_id'] = warehouse.id
+        else:
+            scope = location
+            ctx['location'] = location.id
+        loc_ids = self.env['stock.location'].sudo().search(
+            [('id', 'child_of', scope.id)]).ids
         qty = product.with_context(**ctx).virtual_available
 
         for move in picking.move_ids.filtered(
@@ -111,38 +133,36 @@ class StockOpnameLine(models.Model):
     def _get_stock_qty_by_uom(self, picking, product, uom, loc_ids, date):
         if not uom:
             return 0.0
-        
-        base = [
-            ('state', '=', 'done'),
-            ('product_id', '=', product.id),
-            ('product_uom_id', '=', uom.id),
-            ('move_id.date', '<=', date),
-        ]
-        MoveLine = self.env['stock.move.line'].sudo()
-        qty_in = MoveLine._read_group(
-            base + [('location_dest_id', 'in', loc_ids), ('location_id', 'not in', loc_ids)],
-            [], ['quantity:sum'])[0][0] or 0.0
-        qty_out = MoveLine._read_group(
-            base + [('location_id', 'in', loc_ids), ('location_dest_id', 'not in', loc_ids)],
-            [], ['quantity:sum'])[0][0] or 0.0
 
-        pending = [
-            ('state', 'in', PENDING_STATES),
+        base = [
+            ('state', 'not in', ('draft', 'cancel')),
             ('product_id', '=', product.id),
             ('product_uom', '=', uom.id),
             ('date', '<=', date),
         ]
         origin_id = picking._origin.id
         if origin_id:
-            pending.append(('picking_id', '!=', origin_id))
+            base.append(('picking_id', '!=', origin_id))
+
         Move = self.env['stock.move'].sudo()
-        inc = Move._read_group(
-            pending + [('location_dest_id', 'in', loc_ids), ('location_id', 'not in', loc_ids)],
-            [], ['product_uom_qty:sum'])[0][0] or 0.0
-        out = Move._read_group(
-            pending + [('location_id', 'in', loc_ids), ('location_dest_id', 'not in', loc_ids)],
-            [], ['product_uom_qty:sum'])[0][0] or 0.0
-        return qty_in - qty_out + inc - out
+
+        def _total(extra):
+            domain = base + extra
+            done = Move._read_group(
+                domain + [('quantity', '>', 0)],
+                [], ['quantity:sum'])[0][0] or 0.0
+            demand = Move._read_group(
+                domain + [('quantity', '=', 0)],
+                [], ['product_uom_qty:sum'])[0][0] or 0.0
+            return done + demand
+
+        qty_in = _total([
+            ('location_dest_id', 'in', loc_ids),
+            ('location_id', 'not in', loc_ids)])
+        qty_out = _total([
+            ('location_id', 'in', loc_ids),
+            ('location_dest_id', 'not in', loc_ids)])
+        return qty_in - qty_out
 
     @api.depends('product_id', 'product_uom_id',
                  'picking_id.scheduled_date', 'picking_id.location_id',
