@@ -15,6 +15,8 @@ class StockMove(models.Model):
     tonase_asli_demand = fields.Float(string="Tonase Asli Demand")
     is_tonase_move_line = fields.Boolean(string="is Tonase Move Line?", compute="_compute_is_tonase_move_line", default=False)
     inventory_date = fields.Datetime(string="Inventory Date", help="Date of the inventory adjustment")
+    nama_kapal = fields.Char(string="Nama Kapal", help="Nama kapal pengangkut (laporan stok gudang transit)")
+    delay = fields.Char(string="Delay", help="Keterangan keterlambatan pengiriman (laporan stok gudang transit)")
 
     # FORCE DATE
     date = fields.Datetime(

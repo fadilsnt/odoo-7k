@@ -4,7 +4,8 @@ from odoo.exceptions import UserError
 
 SELECTION_REPORT_TYPE = [
     ('quantity_base', 'Laporan Export'),
-    ('tonase_base', 'Tonasi Asli')
+    ('tonase_base', 'Tonasi Asli'),
+    ('stok_transit', 'Stok Gudang Transit'),
 ]
 
 class WizardInventoryLaporanHariPengganti(models.TransientModel):
@@ -32,6 +33,11 @@ class WizardInventoryLaporanHariPengganti(models.TransientModel):
         
         if self.report_type == 'quantity_base':
             report_obj = self.env.ref('hd_inventory_custom.inventory_laporan_hari_pengganti_xlsx')
+        elif self.report_type == 'stok_transit':
+            # Gudang transit dikenali dari nama yang mengandung kata TRANSIT
+            if self.warehouse_id and 'transit' not in (self.warehouse_id.name or '').lower():
+                raise UserError("Report Type 'Stok Gudang Transit' hanya untuk gudang yang namanya mengandung kata TRANSIT.")
+            report_obj = self.env.ref('hd_inventory_custom.inventory_laporan_stok_transit_xlsx')
 
         report_obj.name = filename
 

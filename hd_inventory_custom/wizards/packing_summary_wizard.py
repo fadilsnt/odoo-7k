@@ -1207,17 +1207,19 @@ class PackingSummaryWizard(models.TransientModel):
                         worksheet1.write(i, 11, avg_tonase_oven, number_right)
                         worksheet1.write(i, 12, '', number_right)
 
-                        if is_selected_grade:
-                            for box_key, b in item.get('boxes', {}).items():
-                                box_ref = branch_refs.setdefault(wh_name, {}).setdefault(box_key, {
-                                    'label': b['label'],
-                                    'weight': 0.0,
-                                    'box': 0.0,
-                                    'tonase': 0.0,
-                                })
-                                box_ref['weight'] = max(box_ref['weight'], float(weight or 0))
-                                box_ref['box'] += (b['qty'] / total_oven) if total_oven else 0
-                                box_ref['tonase'] += (b['qty'] * float(tonase_asli or 0) / total_oven) if total_oven else 0
+                        if is_selected_grade and quantity:
+                            # Grouping: 1 baris per grade. Ungroup: 1 baris per grade + tonase asli.
+                            tonase_key = tonase_asli if self.ungroup_tonase_asli else None
+                            ref = branch_refs.setdefault(wh_name, {}).setdefault(grade_name, {}).setdefault(tonase_key, {
+                                'qty': 0.0,
+                                'qty_tonase': 0.0,
+                                'tonase_kg': 0.0,
+                            })
+                            qty_oven = (quantity / total_oven) if total_oven else 0
+                            ref['qty'] += qty_oven
+                            ref['tonase_kg'] += qty_oven * tonase_asli
+                            if tonase_asli:
+                                ref['qty_tonase'] += qty_oven
 
                         i += 1
 
@@ -1284,13 +1286,18 @@ class PackingSummaryWizard(models.TransientModel):
 
             if branch_refs:
                 branch_rows = []
-                for wh_name, boxes in branch_refs.items():
-                    box_list = sorted(boxes.values(), key=lambda b: (-b['weight'], b['label']))
-                    total_box = sum(b['box'] for b in box_list)
-                    total_tonase = sum(b['tonase'] for b in box_list)
+                for wh_name, grade_refs in branch_refs.items():
+                    # urutan grade mengikuti tabel utama (sequence attribute)
+                    grade_list = [
+                        (grade_name, [refs[key] for key in sorted(refs, key=lambda k: k or 0)])
+                        for grade_name, refs in grade_refs.items()
+                    ]
+                    all_refs = [ref for _name, refs in grade_list for ref in refs]
+                    total_box = sum(ref['qty'] for ref in all_refs)
+                    total_tonase = sum(ref['tonase_kg'] for ref in all_refs)
                     branch_rows.append({
                         'warehouse': wh_name,
-                        'boxes': box_list,
+                        'grades': grade_list,
                         'total_box': total_box,
                         'total_tonase': total_tonase,
                         'total_avg': (total_tonase / total_box) if total_box else 0,
@@ -1309,23 +1316,31 @@ class PackingSummaryWizard(models.TransientModel):
                 worksheet1.set_row(h + 1, 20)
                 worksheet1.merge_range(h, 2, h + 1, 2, 'NO.', header_table)
                 worksheet1.merge_range(h, 3, h + 1, 3, 'PABRIK', header_table)
-                worksheet1.merge_range(h, 4, h + 1, 4, 'UKURAN\nBOX', header_table)
-                worksheet1.merge_range(h, 5, h + 1, 5, 'BOX\n' + ','.join(selected_grades), header_table)
-                worksheet1.merge_range(h, 6, h + 1, 6, 'TONASE ASLI\n(KG)', header_table)
-                worksheet1.merge_range(h, 7, h + 1, 7, 'RATA-RATA\nPER BOX (KG)', header_table)
-                worksheet1.merge_range(h, 8, h + 1, 10, 'KETERANGAN', header_table)
+                worksheet1.merge_range(h, 4, h + 1, 4, 'GRADE', header_table)
+                worksheet1.merge_range(h, 5, h + 1, 5, 'TONASE ASLI', header_table)
+                worksheet1.merge_range(h, 6, h + 1, 6, 'QTY', header_table)
+                worksheet1.merge_range(h, 7, h + 1, 7, 'TONASE ASLI\n(KG)', header_table)
+                worksheet1.merge_range(h, 8, h + 1, 8, 'RATA-RATA\nPER BOX (KG)', header_table)
+                worksheet1.merge_range(h, 9, h + 1, 11, 'KETERANGAN', header_table)
 
                 r = h + 2
                 for no, br in enumerate(branch_rows, 1):
                     first_row = r
-                    for b in br['boxes']:
-                        avg_value = (b['tonase'] / b['box']) if b['box'] else 0
-                        worksheet1.write(r, 4, b['label'], content_left)
-                        worksheet1.write(r, 5, b['box'], number_right)
-                        worksheet1.write(r, 6, b['tonase'], number_right)
-                        worksheet1.write(r, 7, avg_value, number_right)
-                        worksheet1.merge_range(r, 8, r, 10, '', content_left)
-                        r += 1
+                    for grade_name, refs in br['grades']:
+                        if len(refs) > 1:
+                            worksheet1.merge_range(r, 4, r + len(refs) - 1, 4, grade_name, footer_center)
+                        else:
+                            worksheet1.write(r, 4, grade_name, footer_center)
+
+                        for ref in refs:
+                            tonase_asli = (ref['tonase_kg'] / ref['qty_tonase']) if ref['qty_tonase'] else 0
+                            avg_value = (ref['tonase_kg'] / ref['qty']) if ref['qty'] else 0
+                            worksheet1.write(r, 5, tonase_asli, decimal_center)
+                            worksheet1.write(r, 6, ref['qty'], number_right)
+                            worksheet1.write(r, 7, ref['tonase_kg'], number_right)
+                            worksheet1.write(r, 8, avg_value, number_right)
+                            worksheet1.merge_range(r, 9, r, 11, '', content_left)
+                            r += 1
                     last_detail_row = r - 1
 
                     if last_detail_row > first_row:
@@ -1333,11 +1348,11 @@ class PackingSummaryWizard(models.TransientModel):
                     else:
                         worksheet1.write(first_row, 3, br['warehouse'], header_table)
 
-                    worksheet1.merge_range(r, 3, r, 4, 'TOTAL', footer_center)
-                    worksheet1.write(r, 5, br['total_box'], number_right_bold)
-                    worksheet1.write(r, 6, br['total_tonase'], number_right_bold)
-                    worksheet1.write(r, 7, br['total_avg'], number_right_bold)
-                    worksheet1.merge_range(r, 8, r, 10, '', content_left)
+                    worksheet1.merge_range(r, 3, r, 5, 'TOTAL', footer_center)
+                    worksheet1.write(r, 6, br['total_box'], number_right_bold)
+                    worksheet1.write(r, 7, br['total_tonase'], number_right_bold)
+                    worksheet1.write(r, 8, br['total_avg'], number_right_bold)
+                    worksheet1.merge_range(r, 9, r, 11, '', content_left)
 
                     worksheet1.merge_range(first_row, 2, r, 2, no, content_center)
                     r += 1

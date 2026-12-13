@@ -123,8 +123,7 @@ class ReportStockWarehouse(models.AbstractModel):
                     # ]
                     
                     # qty_onhand = sum(self.env['stock.quant'].search(quant_domain).mapped('quantity'))
-                    qty_onhand = ml.product_id.with_context(warehouse_id=wh.id, to_date=end_max_date).virtual_available
-                    qty = qty_onhand
+                    qty = self._get_stock_qty(ml.product_id, wh, end_max_date)
 
                     box = qty
                     # cont = qty / ml.product_id.container_capacity if ml.product_id.container_capacity else 0
@@ -492,7 +491,7 @@ class ReportStockWarehouse(models.AbstractModel):
                 #     ('location_id', 'child_of', wh.view_location_id.id),
                 # ]
                 # qty = sum(self.env['stock.quant'].search(quant_domain).mapped('quantity'))
-                qty = product.with_context(warehouse_id=wh.id, to_date=end_max_date).virtual_available
+                qty = self._get_stock_qty(product, wh, end_max_date)
                 if not qty:
                     continue
 
@@ -556,7 +555,7 @@ class ReportStockWarehouse(models.AbstractModel):
                 #     ('location_id', 'child_of', wh.view_location_id.id),
                 # ]
                 # qty = sum(self.env['stock.quant'].search(quant_domain).mapped('quantity'))
-                qty = product.with_context(warehouse_id=wh.id, to_date=end_max_date).virtual_available
+                qty = self._get_stock_qty(product, wh, end_max_date)
                 if not qty:
                     continue
 
@@ -581,6 +580,48 @@ class ReportStockWarehouse(models.AbstractModel):
             }
         
 
+
+    # ------------------------------------------------------------------
+    # Qty persediaan per gudang
+    # ------------------------------------------------------------------
+    def _is_transit_warehouse(self, warehouse):
+        return 'transit' in (warehouse.name or '').lower()
+
+    def _get_stock_qty(self, product, warehouse, end_max_date):
+        if not self._is_transit_warehouse(warehouse):
+            return product.with_context(
+                warehouse_id=warehouse.id, to_date=end_max_date
+            ).virtual_available
+
+        # NB: operator 'not child_of' tidak ada di domain Odoo, jadi pakai id lokasi
+        wh_loc_ids = self.env['stock.location'].search(
+            [('id', 'child_of', warehouse.view_location_id.id)]).ids
+        Move = self.env['stock.move']
+        base_domain = [
+            ('product_id', '=', product.id),
+            ('state', 'in', ['waiting', 'confirmed', 'partially_available', 'assigned', 'done']),
+            '|',
+            ('picking_id.actual_date', '<=', end_max_date),  # actual_date terisi
+            '&', ('picking_id', '=', False), ('date', '<=', end_max_date),
+        ]
+
+        incoming = Move.search(base_domain + [
+            ('location_dest_id', 'in', wh_loc_ids),
+            ('location_id', 'not in', wh_loc_ids),
+        ])
+        outgoing = Move.search(base_domain + [
+            ('location_id', 'in', wh_loc_ids),
+            ('location_dest_id', 'not in', wh_loc_ids),
+        ])
+
+        def _sum_qty(moves):
+            total = 0.0
+            for m in moves:
+                qty = m.quantity if m.state == 'done' else m.product_uom_qty
+                total += m.product_uom._compute_quantity(qty, product.uom_id)
+            return total
+
+        return _sum_qty(incoming) - _sum_qty(outgoing)
 
     def _get_fuel_variant_values(self, product):
         """

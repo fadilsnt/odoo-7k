@@ -16,6 +16,14 @@
         <field name="report_file">Laporan_Inventory_Hari_Pengganti_Tonase</field>
     </record>
 
+    <record id="inventory_laporan_stok_transit_xlsx" model="ir.actions.report">
+        <field name="name">Laporan Harian Stok Gudang Transit</field>
+        <field name="model">wizard.inventory.laporan.hari.pengganti</field>
+        <field name="report_type">xlsx</field>
+        <field name="report_name">hd_inventory_custom.inventory_laporan_stok_transit_xlsx</field>
+        <field name="report_file">Laporan_Harian_Stok_Gudang_Transit</field>
+    </record>
+
     <record id="action_report_bukti_terima_barang" model="ir.actions.report">
         <field name="name">Bukti Terima Barang</field>
         <field name="model">purchase.order</field>

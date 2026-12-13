@@ -5,7 +5,7 @@
     "website": "",
     "category": "Inventory",
     "summary": "Custom Export Stock Report with PDF",
-    "depends": ["base", "stock", "product", "web"],
+    "depends": ["base", "stock", "product", "web", "fjr_custom_stock"],
     "data": [
         "views/stock_picking.xml",
         "views/tree_form_view.xml",
