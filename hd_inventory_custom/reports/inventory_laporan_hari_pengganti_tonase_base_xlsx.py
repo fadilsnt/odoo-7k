@@ -116,22 +116,22 @@ def format_tanggal_indonesia(dt=None):
 
     return "{} / {} {} {}".format(hari_map[dt.weekday()], dt.day, bulan_map[dt.month], dt.year)
 
-def _grade_sort_key(grade):
-    if grade == "UNCLASSIFIED":
-        return (99, "")
+def _grade_sort_key(classification, grade_order):
+    if classification == "UNCLASSIFIED":
+        return (1, 0, 0.0, "")
 
-    m = re.match(r'^([A-Z]+)', grade)
-    grade_key = m.group(1) if m else grade
+    # format classification: "<grade> (<box>)"
+    grade, sep, box = classification.rpartition(" (")
+    if not sep:
+        grade, box = classification, ""
 
-    grade_order = {
-        'A': 1,
-        'B': 2,
-        'BC': 3,
-        'C': 4,
-        'D': 5, 
-    }
+    m = re.search(r'\d+(?:[.,]\d+)?', box)
+    box_size = float(m.group().replace(',', '.')) if m else 0.0
 
-    return (grade_order.get(grade_key, 50), grade_key)
+    return (0, grade_order.get(grade.strip(), len(grade_order)), box_size, classification)
+
+def _uom_sort_key(uom, product):
+    return ((uom or "").lower(), (product or "").lower())
 
 def _get_oven_key(oven, prod_date):
     if not oven:
@@ -424,6 +424,17 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
 
         return row[0] if row and row[0] else {}
     
+    def _get_grade_order(self):
+        self.env.cr.execute("""
+            SELECT pav.name->>'id_ID'
+            FROM product_attribute_value pav
+            JOIN product_attribute pa ON pa.id = pav.attribute_id
+            WHERE pa.name->>'id_ID' = 'Grade'
+            ORDER BY pav.sequence, pav.id
+        """)
+        names = [(row[0] or "").strip() for row in self.env.cr.fetchall()]
+        return {name: index for index, name in enumerate(names)}
+
     def _get_repack_data(self, report_date, warehouse_id=None):
         if isinstance(report_date, str):
             report_date = datetime.strptime(report_date, "%Y-%m-%d")
@@ -550,6 +561,10 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
         date_today = format_tanggal_indonesia(report_date)
         data_report = self._get_data_xlsx_report(report_date, warehouse.id if warehouse else None)
         repack_data = self._get_repack_data(report_date, warehouse.id if warehouse else None)
+        grade_order = self._get_grade_order()
+
+        def grade_sort_key(classification):
+            return _grade_sort_key(classification, grade_order)
 
         tz = pytz.timezone("Asia/Jakarta")
         date_local = datetime.strptime(report_date, "%Y-%m-%d")
@@ -821,7 +836,7 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
             # ================= COMPUTE TOTAL PER GRADE =================
             if total_per_grade is None:
                 total_per_grade = {}
-                for grade in sorted(data_map.keys(), key=_grade_sort_key):
+                for grade in sorted(data_map.keys(), key=grade_sort_key):
                     oven_data = data_map[grade]
 
             unclassified_total = sum(
@@ -868,7 +883,7 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
             # ================= WRITE DATA (GRADE) =================
             grade_start_row = row
 
-            for grade in sorted(data_map.keys(), key=_grade_sort_key):
+            for grade in sorted(data_map.keys(), key=grade_sort_key):
                 oven_data = data_map[grade]
 
                 if grade == "UNCLASSIFIED":
@@ -928,65 +943,37 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                                 "uom": uom,
                             })
 
-                products = sorted(product_per_oven.keys())
+                special_keys = sorted(
+                    {
+                        (product_name, item["uom"])
+                        for product_name, per_oven in product_per_oven.items()
+                        for items in per_oven.values()
+                        for item in items
+                    },
+                    key=lambda k: _uom_sort_key(k[1], k[0])
+                )
 
-                for product_name in products:
-                    oven_grouped_data = {}
-
-                    # Ambil seluruh UOM dari semua oven untuk produk ini
-                    all_uoms = sorted(
-                        {
-                            item["uom"]
-                            for oven_items in product_per_oven[product_name].values()
-                            for item in oven_items
-                        },
-                        key=lambda x: x.lower()
-                    )
-
-                    max_lines = len(all_uoms)
+                for product_name, uom_str in special_keys:
+                    sheet.write(row, 0, f"{product_name} ({uom_str})", fmt_grade)
+                    col = 1
 
                     for oven in oven_list:
-                        items = product_per_oven[product_name].get(oven, [])
-                        grouped = {}
+                        qtys = [
+                            item["qty"]
+                            for item in product_per_oven[product_name].get(oven, [])
+                            if item["uom"] == uom_str
+                        ]
 
-                        for item in items:
-                            grouped.setdefault(item["uom"], [])
-                            grouped[item["uom"]].append(item["qty"])
+                        if qtys:
+                            sheet.write(row, col, " | ".join(fmt_qty(q) for q in qtys), fmt_number)
+                            sheet.write(row, col + 1, uom_str, fmt_text_center)
+                        else:
+                            sheet.write(row, col, "-", fmt_number)
+                            sheet.write(row, col + 1, "-", fmt_text_center)
 
-                        grouped_list = []
+                        col += 2
 
-                        for uom in all_uoms:
-                            qtys = grouped.get(uom, [])
-
-                            grouped_list.append({
-                                "uom": uom,
-                                "qty_str": " | ".join(str(fmt_qty(q)) for q in qtys) if qtys else "-"
-                            })
-
-                        oven_grouped_data[oven] = grouped_list
-
-                    for line_index in range(max_lines):
-                        uom_str = all_uoms[line_index]
-
-                        display_name = f"{product_name} ({uom_str})"
-
-                        sheet.write(row + line_index, 0, display_name, fmt_grade)
-
-                        col = 1
-
-                        for oven in oven_list:
-                            data = oven_grouped_data[oven][line_index]
-
-                            if data["qty_str"] != "-":
-                                sheet.write(row + line_index, col, data["qty_str"], fmt_number)
-                                sheet.write(row + line_index, col + 1, data["uom"], fmt_text_center)
-                            else:
-                                sheet.write(row + line_index, col, "-", fmt_number)
-                                sheet.write(row + line_index, col + 1, "-", fmt_text_center)
-
-                            col += 2
-
-                    row += max_lines
+                    row += 1
 
             # ================= TOTAL ROW =================
             sheet.write(row, 0, "TOTAL QTY (KG)", fmt_header)
@@ -1014,7 +1001,7 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                 sheet.write(grade_row_header, grade_col_start + 3, "GRADE", fmt_header)
 
                 grade_row = grade_start_row
-                for grade in sorted(data_map.keys(), key=_grade_sort_key):
+                for grade in sorted(data_map.keys(), key=grade_sort_key):
                     product_qty = {}
                     product_qty_raw = {}  # <-- tambahan
 
@@ -1058,7 +1045,9 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                     
             # ================= LOOP PRODUK LOKAL / FUEL =================
             if aggregated_special:
-                for p_name, p_data in sorted(aggregated_special.items()):
+                special_rows = []
+
+                for p_name, p_data in aggregated_special.items():
                     category = p_data.get("category", "-")
 
                     # ============================================
@@ -1090,19 +1079,19 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                             uom_data[uom]["qty"] += qty
                             uom_data[uom]["total"] += value
 
-                    # ============================================
-                    # WRITE ROW PER UOM
-                    # ============================================
-                    for uom, vals in sorted(uom_data.items()):
-                        qty = vals["qty"]
-                        total = vals["total"]
+                    for uom, vals in uom_data.items():
+                        special_rows.append((p_name, uom, vals))
 
-                        sheet.write(grade_row, grade_col_start, p_name, fmt_text_center)
-                        sheet.write(grade_row, grade_col_start + 1, fmt_qty(qty), fmt_number)
-                        sheet.write(grade_row, grade_col_start + 2, fmt_qty(total), fmt_grade_total)
-                        sheet.write(grade_row, grade_col_start + 3, uom, fmt_grade)
+                # ============================================
+                # WRITE ROW PER UOM (urut nama UoM)
+                # ============================================
+                for p_name, uom, vals in sorted(special_rows, key=lambda r: _uom_sort_key(r[1], r[0])):
+                    sheet.write(grade_row, grade_col_start, p_name, fmt_text_center)
+                    sheet.write(grade_row, grade_col_start + 1, fmt_qty(vals["qty"]), fmt_number)
+                    sheet.write(grade_row, grade_col_start + 2, fmt_qty(vals["total"]), fmt_grade_total)
+                    sheet.write(grade_row, grade_col_start + 3, uom, fmt_grade)
 
-                        grade_row += 1
+                    grade_row += 1
 
             # ================= TOTAL SELURUH GRADE & RATA-RATA =================
             total_all_grades = 0
