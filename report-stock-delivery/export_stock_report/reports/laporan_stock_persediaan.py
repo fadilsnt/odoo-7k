@@ -5,6 +5,7 @@ import re
 import random
 import logging
 import pytz
+from odoo.tools import float_is_zero
 
 _logger = logging.getLogger(__name__)
 
@@ -66,91 +67,84 @@ class ReportStockWarehouse(models.AbstractModel):
 
             # ===== Loop picking & move line =====
             seen_quant = set()  # untuk menghindari double counting per (product, owner, warehouse)
-            for picking in pickings:
-                wh = picking.picking_type_id.warehouse_id
+
+            def add_row(product, partner, wh):
+                # kategori filter tetap sama
+                categ_name = (product.categ_id.name or "").lower()
+                if wizard.kategori_selection in ("export", "lokal") and categ_name != wizard.kategori_selection:
+                    return
+
+                if wizard.sales_person_ids and partner.id not in wizard.sales_person_ids.ids:
+                    return
+
+                # key untuk mencegah hitungan berulang sama (product, owner, warehouse)
+                seen_key = (product.id, partner.id, wh.id)
+                if seen_key in seen_quant:
+                    return
+                seen_quant.add(seen_key)
+
+                qty = self._get_stock_qty(product, wh, end_max_date)
+                is_transit = self._is_transit_warehouse(wh)
+                # gudang transit: jangan buat baris kosong untuk produk yang stoknya sudah habis
+                if is_transit and float_is_zero(qty, precision_rounding=product.uom_id.rounding):
+                    return
+
                 wh_name = wh.name
                 warehouses.add(wh_name)
+                salesperson = partner.name or "TANPA OWNER"
+                customer = product.sales_person_ids[0].name if product.sales_person_ids else 'None'
+                prod = product.display_name
+                products.add(prod)
+
+                grade = self._get_grade(product)
+                if grade:
+                    grades.add(grade)
+
+                box = qty
+                cont_capacity = self._get_cont_capacity(product)
+                cont = qty / cont_capacity if cont_capacity else 0
+
+                # Simpan ke results
+                data_dict = results[salesperson][customer][prod][wh_name]
+                data_dict["box"] += box
+                data_dict["cont"] += cont
+                data_dict["grade"] = grade
+                data_dict["name_product"] = product.name
+
+                # Total per warehouse
+                warehouse_totals[wh_name]["box"] += box
+                warehouse_totals[wh_name]["cont"] += cont
+
+                # === customer_totals: per warehouse ===
+                customer_totals[salesperson][customer][wh_name]["box"] += box
+                customer_totals[salesperson][customer][wh_name]["cont"] += cont
+                # and accumulate total under key "total"
+                customer_totals[salesperson][customer]["total"]["box"] += box
+                customer_totals[salesperson][customer]["total"]["cont"] += cont
+
+                # Total global
+                grand_totals["box"] += box
+                grand_totals["cont"] += cont
+
+            # --- Gudang selain transit: berdasarkan penerimaan (tidak berubah) ---
+            for picking in pickings:
+                wh = picking.picking_type_id.warehouse_id
+                if self._is_transit_warehouse(wh):
+                    continue
+                warehouses.add(wh.name)
 
                 for ml in picking.move_line_ids:
-                    # kategori filter tetap sama
-                    categ_name = (ml.product_id.categ_id.name or "").lower()
-                    if wizard.kategori_selection == "export" and categ_name != "export":
-                        continue
-                    elif wizard.kategori_selection == "lokal" and categ_name != "lokal":
-                        continue
-
                     # ambil salesperson dari move
                     partner = ml.move_id.owner_id
+                    if partner:
+                        add_row(ml.product_id, partner, wh)
 
-                    _logger.info(
-                        "MOVE=%s OWNER=%s",
-                        ml.move_id.id,
-                        partner.name if partner else "-"
-                    )
-
-                    if not partner:
-                        continue
-
-                    if wizard.sales_person_ids and partner.id not in wizard.sales_person_ids.ids:
-                        continue
-
-                    salesperson = partner.name
-                    customer = ml.product_id.sales_person_ids[0].name if ml.product_id.sales_person_ids else 'None'
-                    partner_ids = (partner.id,)
-
-                    prod = ml.product_id.display_name
-                    products.add(prod)
-                    pr_name = ml.product_id.name
-
-                    # Ambil grade dari nama produk (misal Product (A))
-                    # match = re.search(r'\((.*?)\)', prod)
-                    # grade_from_display_name = match.group(1) if match else None
-                    grade_from_display_name = self._get_grade(ml.product_id)
-                    if grade_from_display_name:
-                        grades.add(grade_from_display_name)
-
-                    # key untuk mencegah hitungan berulang sama (product, owner, warehouse)
-                    seen_key = (ml.product_id.id, partner_ids, wh.id)
-                    if seen_key in seen_quant:
-                        # sudah dihitung quant untuk kombinasi ini => skip
-                        continue
-                    seen_quant.add(seen_key)
-
-                    # quant_domain = [
-                    #     ('product_id', '=', ml.product_id.id),
-                    #     ('location_id', 'child_of', wh.view_location_id.id),
-                    #     # ('owner_id', 'in', partners.ids)
-                    # ]
-                    
-                    # qty_onhand = sum(self.env['stock.quant'].search(quant_domain).mapped('quantity'))
-                    qty = self._get_stock_qty(ml.product_id, wh, end_max_date)
-
-                    box = qty
-                    # cont = qty / ml.product_id.container_capacity if ml.product_id.container_capacity else 0
-                    cont_capacity = self._get_cont_capacity(ml.product_id)
-                    cont = qty / cont_capacity if cont_capacity else 0
-
-                    # Simpan ke results
-                    data_dict = results[salesperson][customer][prod][wh_name]
-                    data_dict["box"] += box
-                    data_dict["cont"] += cont
-                    data_dict["grade"] = grade_from_display_name
-                    data_dict["name_product"] = pr_name
-
-                    # Total per warehouse
-                    warehouse_totals[wh_name]["box"] += box
-                    warehouse_totals[wh_name]["cont"] += cont
-
-                    # === customer_totals: per warehouse ===
-                    customer_totals[salesperson][customer][wh_name]["box"] += box
-                    customer_totals[salesperson][customer][wh_name]["cont"] += cont
-                    # and accumulate total under key "total"
-                    customer_totals[salesperson][customer]["total"]["box"] += box
-                    customer_totals[salesperson][customer]["total"]["cont"] += cont
-
-                    # Total global
-                    grand_totals["box"] += box
-                    grand_totals["cont"] += cont
+            # --- Gudang transit: barang masuk lewat Transfer Internal dll ---
+            selected_warehouses = wizard.warehouse_ids or self.env['stock.warehouse'].search([])
+            for wh in selected_warehouses.filtered(self._is_transit_warehouse):
+                warehouses.add(wh.name)
+                for product, partner in self._get_transit_products(wh, end_max_date):
+                    add_row(product, partner, wh)
 
             # ===== Hitung total per produk (per warehouse & total) =====
             product_group_totals = defaultdict(lambda: defaultdict(lambda: defaultdict(lambda: {"box": 0, "cont": 0})))
@@ -587,32 +581,92 @@ class ReportStockWarehouse(models.AbstractModel):
     def _is_transit_warehouse(self, warehouse):
         return 'transit' in (warehouse.name or '').lower()
 
+    # ------------------------------------------------------------------
+    # Aturan tanggal khusus gudang transit
+    #   - Transfer Internal (Masuk/Keluar) : actual_date
+    #   - Penerimaan, Pengiriman, Repack, Opname, dll : scheduled_date
+    #   - Move tanpa picking : date move
+    # ------------------------------------------------------------------
+    def _is_internal_transfer(self, move):
+        if move.picking_id.picking_type_id.code != 'internal':
+            return False
+        # Repack & Opname (field dari modul lain) tetap mengikuti scheduled_date
+        return not any(
+            name in move._fields and move[name]
+            for name in ('is_opname', 'opname_line_id', 'repack_line_id', 'repack_output_id')
+        )
+
+    def _effective_date(self, move):
+        """Tanggal move dihitung ke stok transit; False = belum masuk/keluar."""
+        if not move.picking_id:
+            return move.date
+        if self._is_internal_transfer(move):
+            return move.picking_id.actual_date
+        return move.picking_id.scheduled_date
+
+    def _get_transit_moves(self, warehouse, end_max_date, extra_domain=None):
+        """Return (move masuk, move keluar) gudang transit s/d end_max_date."""
+        # NB: operator 'not child_of' tidak ada di domain Odoo, jadi pakai id lokasi
+        wh_loc_ids = self.env['stock.location'].search(
+            [('id', 'child_of', warehouse.view_location_id.id)]).ids
+        Move = self.env['stock.move']
+        # Pra-filter saja; tanggal yang dipakai ditentukan _effective_date()
+        base_domain = (extra_domain or []) + [
+            ('state', 'in', ['waiting', 'confirmed', 'partially_available', 'assigned', 'done']),
+            '|', '|',
+            ('picking_id.actual_date', '<=', end_max_date),
+            ('picking_id.scheduled_date', '<=', end_max_date),
+            '&', ('picking_id', '=', False), ('date', '<=', end_max_date),
+        ]
+
+        def _counted(move):
+            eff = self._effective_date(move)
+            return bool(eff) and eff <= end_max_date
+
+        incoming = Move.search(base_domain + [
+            ('location_dest_id', 'in', wh_loc_ids),
+            ('location_id', 'not in', wh_loc_ids),
+        ]).filtered(_counted)
+        outgoing = Move.search(base_domain + [
+            ('location_id', 'in', wh_loc_ids),
+            ('location_dest_id', 'not in', wh_loc_ids),
+        ]).filtered(_counted)
+        return incoming, outgoing
+
+    def _get_transit_products(self, warehouse, end_max_date):
+        """Daftar (product, owner) yang pernah masuk ke gudang transit."""
+        incoming = self._get_transit_moves(warehouse, end_max_date)[0]
+        no_owner = self.env['res.partner']
+        owners = {}  # product -> recordset owner
+        for move in incoming:
+            owner = (move.owner_id
+                     or move.move_line_ids.mapped('owner_id')
+                     or move.picking_id.owner_id)
+            owners[move.product_id] = owners.get(move.product_id, no_owner) | owner
+
+        result = []
+        for product, partners in owners.items():
+            if not partners:
+                # Transfer tanpa owner: pakai owner dari penerimaan produk ini,
+                # hanya jika ownernya cuma satu
+                received = self.env['stock.move'].search([
+                    ('product_id', '=', product.id),
+                    ('picking_id.picking_type_code', '=', 'incoming'),
+                    ('state', 'not in', ['draft', 'cancel']),
+                    ('owner_id', '!=', False),
+                ]).mapped('owner_id')
+                partners = received if len(received) == 1 else no_owner
+            result += [(product, partner) for partner in partners] or [(product, no_owner)]
+        return result
+
     def _get_stock_qty(self, product, warehouse, end_max_date):
         if not self._is_transit_warehouse(warehouse):
             return product.with_context(
                 warehouse_id=warehouse.id, to_date=end_max_date
             ).virtual_available
 
-        # NB: operator 'not child_of' tidak ada di domain Odoo, jadi pakai id lokasi
-        wh_loc_ids = self.env['stock.location'].search(
-            [('id', 'child_of', warehouse.view_location_id.id)]).ids
-        Move = self.env['stock.move']
-        base_domain = [
-            ('product_id', '=', product.id),
-            ('state', 'in', ['waiting', 'confirmed', 'partially_available', 'assigned', 'done']),
-            '|',
-            ('picking_id.actual_date', '<=', end_max_date),  # actual_date terisi
-            '&', ('picking_id', '=', False), ('date', '<=', end_max_date),
-        ]
-
-        incoming = Move.search(base_domain + [
-            ('location_dest_id', 'in', wh_loc_ids),
-            ('location_id', 'not in', wh_loc_ids),
-        ])
-        outgoing = Move.search(base_domain + [
-            ('location_id', 'in', wh_loc_ids),
-            ('location_dest_id', 'not in', wh_loc_ids),
-        ])
+        incoming, outgoing = self._get_transit_moves(
+            warehouse, end_max_date, [('product_id', '=', product.id)])
 
         def _sum_qty(moves):
             total = 0.0

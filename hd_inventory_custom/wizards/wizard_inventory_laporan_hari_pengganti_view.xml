@@ -20,7 +20,7 @@
                                     <ul>
                                         <li><b>Laporan Export</b> : Mengambil nilai tonase yang sudah disepakati oleh bagian QC dan marketing.</li>
                                         <li><b>Tonasi Asli</b> : Nilai tonase asli yang sudah diinput pada laporan dari masing-masing cabang.</li>
-                                        <li><b>Stok Gudang Transit</b> : Kartu stok gudang yang namanya mengandung kata TRANSIT (stok per box, bahan penolong, dan tabel Dalam Perjalanan). Barang dianggap masuk jika <b>Actual Date</b> picking sudah diisi, jika belum maka tampil di tabel Dalam Perjalanan.</li>
+                                        <li><b>Stok Gudang Transit</b> : Kartu stok gudang yang namanya mengandung kata TRANSIT (stok per box, bahan penolong, dan tabel Dalam Perjalanan). <b>Transfer Internal</b> (mutasi masuk/keluar) dihitung berdasarkan <b>Actual Date</b>, mutasi masuk yang belum memiliki Actual Date tampil di tabel Dalam Perjalanan. Penerimaan, Pengiriman, Repack, Opname, dan lainnya dihitung berdasarkan <b>Scheduled Date</b>.</li>
                                     </ul>
                                 </li>
                             </ul>

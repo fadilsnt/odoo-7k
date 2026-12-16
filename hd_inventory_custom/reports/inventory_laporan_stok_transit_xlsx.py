@@ -85,17 +85,44 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         return pytz.UTC.localize(dt).astimezone(tz).strftime('%d/%m/%Y')
 
     # ------------------------------------------------------------------
-    # Ledger stok (aturan actual_date)
+    # Aturan tanggal stok
+    #   - Transfer Internal (Mutasi Masuk/Keluar) : actual_date
+    #   - Penerimaan, Pengiriman, Repack, Opname, dll : scheduled_date
+    #   - Move tanpa picking : date move
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_internal_transfer(move):
+        # Repack & Opname bisa memakai picking type internal, tetapi
+        # tetap mengikuti scheduled_date.
+        return bool(
+            move.picking_id
+            and move.picking_id.picking_type_id.code == 'internal'
+            and not (move.is_opname or move.opname_line_id
+                     or move.repack_line_id or move.repack_output_id)
+        )
+
+    def _effective_date(self, move):
+        """Tanggal move dihitung ke stok; False = belum masuk/keluar."""
+        if not move.picking_id:
+            return move.date
+        if self._is_internal_transfer(move):
+            return move.picking_id.actual_date
+        return move.picking_id.scheduled_date
+
+    # ------------------------------------------------------------------
+    # Ledger stok
     # ------------------------------------------------------------------
     def _get_ledger(self, warehouse, end_utc):
         Move = self.env['stock.move']
         wh_loc_ids = self.env['stock.location'].search(
             [('id', 'child_of', warehouse.view_location_id.id)]).ids
 
+        # Pra-filter saja; tanggal yang dipakai ditentukan _effective_date()
         base_domain = [
             ('state', 'in', MOVE_STATES),
-            '|',
+            '|', '|',
             ('picking_id.actual_date', '<=', end_utc),
+            ('picking_id.scheduled_date', '<=', end_utc),
             '&', ('picking_id', '=', False), ('date', '<=', end_utc),
         ]
         incoming = Move.search(base_domain + [
@@ -110,10 +137,12 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         ledger = []
         for sign, moves in ((1, incoming), (-1, outgoing)):
             for move in moves:
+                eff = self._effective_date(move)
+                if not eff or eff > end_utc:
+                    continue
                 qty = move.quantity if move.state == 'done' else move.product_uom_qty
                 qty = move.product_uom._compute_quantity(
                     qty, move.product_id.uom_id, round=False)
-                eff = move.picking_id.actual_date if move.picking_id else move.date
                 ledger.append((move.product_id, eff, sign * qty))
         return ledger
 
@@ -135,6 +164,9 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
             ('location_dest_id', 'in', wh_loc_ids),
             ('location_id', 'not in', wh_loc_ids),
         ], order='etd, no_cont, id')
+        # Hanya Transfer Internal: jenis lain sudah masuk tabel stok
+        # berdasarkan scheduled_date, jadi tidak boleh tampil dua kali.
+        moves = moves.filtered(self._is_internal_transfer)
 
         groups = {}  # key -> dict
         for move in moves:
