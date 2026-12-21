@@ -138,19 +138,11 @@ class StockPickingLaporanHarian(models.Model):
                         bypass_move_line_create=True,
                     ).write({'product_uom_qty': total_qty})
 
-            # Rollback kontribusi Consume Move yang dibuat oleh batch ini
-            for consume in rec.consume_line_ids:
-                consume_move = rec.picking_id.consume_move_ids.filtered(
-                    lambda m: m.product_id.id == consume.product_id.id
-                )
-                if consume_move:
-                    new_qty = max(consume_move.product_uom_qty - consume.qty, 0.0)
-                    consume_move.sudo().write({
-                        'product_uom_qty': new_qty,
-                        'quantity': new_qty,
-                    })
-
+            # Hapus consume milik Laporan ini, lalu hitung ulang totalnya
+            # dari Laporan Harian yang tersisa
+            products = rec.consume_line_ids.mapped('product_id')
             rec.consume_line_ids.sudo().unlink()
+            rec.picking_id._sync_consume_from_laporan(products)
 
     def action_delete(self):
         self.ensure_one()

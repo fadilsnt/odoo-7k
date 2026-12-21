@@ -147,6 +147,50 @@ class StockPicking(models.Model):
 
         return valid_moves
 
+    def _sync_consume_from_laporan(self, products):
+        self.ensure_one()
+        picking = self.sudo()
+        Snapshot = self.env['stock.picking.laporan.harian.consume'].sudo()
+
+        for product in products:
+            snapshots = Snapshot.search([
+                ('laporan_harian_id.picking_id', '=', picking.id),
+                ('product_id', '=', product.id),
+            ])
+            moves = self.env['stock.move'].sudo().search([
+                ('picking_id', '=', picking.id),
+                ('product_id', '=', product.id),
+                ('is_consume', '=', True),
+                ('state', 'not in', ('done', 'cancel')),
+            ], order='id')
+            uom = moves[:1].product_uom or product.uom_id
+            total = sum(
+                (s.product_uom_id or product.uom_id)._compute_quantity(s.qty, uom)
+                for s in snapshots
+            )
+
+            if moves:
+                moves[0].write({'product_uom_qty': total, 'quantity': total})
+                # Gabungkan jika ada lebih dari satu Consume Move per produk
+                if moves[1:]:
+                    moves[1:].write({'product_uom_qty': 0.0, 'quantity': 0.0})
+            elif total:
+                moves = self.env['stock.move'].sudo().create({
+                    'name': picking.name + ' - ' + product.name,
+                    'date': picking.scheduled_date,
+                    'date_deadline': picking.date_deadline or picking.scheduled_date,
+                    'product_id': product.id,
+                    'product_uom_qty': total,
+                    'quantity': total,
+                    'product_uom': uom.id,
+                    'location_id': picking.location_dest_id.id,
+                    'location_dest_id': picking._get_scrap_location(picking).id,
+                    'picking_id': picking.id,
+                    'is_consume': True,
+                })
+
+            moves.move_line_ids.write({'date': picking.scheduled_date})
+
     def _get_scrap_location(self, picking):
         scrap_location = self.env['stock.location'].search([
             ('scrap_location', '=', True),

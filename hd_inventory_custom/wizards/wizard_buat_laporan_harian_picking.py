@@ -180,11 +180,6 @@ class WizardBuatLaporanHarianPicking(models.TransientModel):
         }
 
     def _get_or_create_laporan_harian(self):
-        """Mode Edit (laporan_harian_id terisi): buang kontribusi lama batch
-        ini (Move Line & Consume Move) lalu tulis ulang header-nya, supaya
-        _upsert_move_line/_sync_consume_move di bawah menulis data yang
-        benar-benar baru dari Wizard. Mode Baru: buat 1 baris Data Laporan
-        Harian baru (kode otomatis, lihat stock.picking.laporan.harian.create)."""
         vals = self._laporan_harian_vals()
 
         if self.laporan_harian_id:
@@ -290,46 +285,17 @@ class WizardBuatLaporanHarianPicking(models.TransientModel):
     def _sync_consume_move(self, laporan):
         ConsumeSnapshot = self.env['stock.picking.laporan.harian.consume'].sudo()
 
-        for line in self.consume_line_ids:
-            if line.product_id.id not in self.picking_id.consume_move_ids.mapped('product_id').ids:
-                scrap_location_id = self.picking_id._get_scrap_location(self.picking_id)
-                move_id = self.env['stock.move'].create({
-                    'name': self.picking_id.name + ' - ' + line.product_id.name,
-                    'date': self.picking_id.scheduled_date,
-                    'date_deadline': self.picking_id.date_deadline or self.picking_id.scheduled_date,
-                    'product_id': line.product_id.id,
-                    'product_uom_qty': line.qty,
-                    'quantity': line.qty,
-                    'product_uom': line.product_uom_id.id,
-                    'location_id': self.picking_id.location_dest_id.id,
-                    'location_dest_id': scrap_location_id.id,
-                    'picking_id': self.picking_id.id,
-                    'is_consume': True,
-                })
-                for line2 in move_id.move_line_ids:
-                    line2.write({
-                        'date': self.picking_id.scheduled_date,
-                    })
-
-            else:
-                for consume in self.picking_id.consume_move_ids.filtered(lambda l: l.product_id.id == line.product_id.id):
-                    consume.write({
-                        'product_uom_qty': consume.product_uom_qty + line.qty,
-                        'quantity': consume.product_uom_qty + line.qty,
-                        'product_uom': line.product_uom_id.id,
-                    })
-                    for line2 in consume.move_line_ids:
-                        line2.write({
-                            'date': self.picking_id.scheduled_date,
-                        })
-
+        for line in self.consume_line_ids.filtered('product_id'):
             ConsumeSnapshot.create({
                 'laporan_harian_id': laporan.id,
                 'product_id': line.product_id.id,
                 'qty': line.qty,
                 'product_uom_id': line.product_uom_id.id,
             })
-    
+
+        self.picking_id._sync_consume_from_laporan(
+            self.consume_line_ids.mapped('product_id'))
+
     def update_consume(self):
         self.ensure_one()
 
