@@ -21,6 +21,8 @@ MOVE_STATES = ['waiting', 'confirmed', 'partially_available', 'assigned', 'done'
 BOX_CATEGORIES = ('EXPORT', 'FUEL')
 BOX_EXCLUDED_NAMES = ('SCRAP', 'FUEL JUMBO BAG')
 SIDE_SECTIONS = (('LOKAL', 'LOKAL'), ('SCRAP', 'FUEL'), ('AVALAN', 'AVALAN'))
+# Kategori yang qty-nya dihitung per satuan kemasan transaksi (mis. KRG 20 KG)
+PACK_CATEGORIES = BOX_CATEGORIES + ('LOKAL', 'AVALAN')
 BAHAN_PARENT_CATEGORIES = ('BAHAN PENOLONG', 'BAHAN PACKING')
 FONT_SIZE = 16
 RIGHT_COL = 12  # kolom awal blok kanan (tabel stok per box)
@@ -85,6 +87,40 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         return pytz.UTC.localize(dt).astimezone(tz).strftime('%d/%m/%Y')
 
     # ------------------------------------------------------------------
+    # Satuan kemasan
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_pack_product(product):
+        return (product.categ_id.name or '').upper() in PACK_CATEGORIES
+
+    def _aggregate_packs(self, ledger):
+        """Saldo per (produk, satuan kemasan) tanpa konversi ke satuan dasar.
+
+        Transaksi eceran (berat satuan <= 1, mis. KG dari opname) dikonversi
+        ke satuan kemasan jika produk hanya punya satu satuan kemasan.
+        """
+        packs = defaultdict(dict)  # product.id -> {uom.id: uom}
+        for product, _eff, _qty, uom in ledger:
+            if uom.weight_per_uom_category > 1:
+                packs[product.id][uom.id] = uom
+
+        agg = defaultdict(lambda: {'sisa': 0.0})
+        keys = {}
+        for product, eff, qty, uom in ledger:
+            if not self._is_pack_product(product):
+                continue
+            options = list(packs.get(product.id, {}).values())
+            if uom.weight_per_uom_category <= 1 and len(options) == 1:
+                qty = uom._compute_quantity(qty, options[0], round=False)
+                uom = options[0]
+            keys[(product.id, uom.id)] = (product, uom)
+            agg[(product.id, uom.id)]['sisa'] += qty
+        return [
+            (product, uom, round(agg[key]['sisa'], 4))
+            for key, (product, uom) in keys.items()
+        ]
+
+    # ------------------------------------------------------------------
     # Aturan tanggal stok
     #   - Transfer Internal (Mutasi Masuk/Keluar) : actual_date
     #   - Penerimaan, Pengiriman, Repack, Opname, dll : scheduled_date
@@ -141,9 +177,8 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
                 if not eff or eff > end_utc:
                     continue
                 qty = move.quantity if move.state == 'done' else move.product_uom_qty
-                qty = move.product_uom._compute_quantity(
-                    qty, move.product_id.uom_id, round=False)
-                ledger.append((move.product_id, eff, sign * qty))
+                # qty tetap dalam satuan transaksi (move.product_uom)
+                ledger.append((move.product_id, eff, sign * qty, move.product_uom))
         return ledger
 
     # ------------------------------------------------------------------
@@ -194,9 +229,13 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
             per_product = defaultdict(float)
             if lines:
                 for line in lines:
-                    per_product[line.product_id] += line.quantity_product_uom
+                    per_product[line.product_id] += (
+                        line.quantity if self._is_pack_product(line.product_id)
+                        else line.quantity_product_uom)
             else:
-                per_product[move.product_id] += move.product_qty
+                per_product[move.product_id] += (
+                    move.product_uom_qty if self._is_pack_product(move.product_id)
+                    else move.product_qty)
 
             for product, qty in per_product.items():
                 group['rows'].append({
@@ -226,7 +265,9 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         # --- agregasi per produk ---
         agg = defaultdict(lambda: {'awal': 0.0, 'terima': 0.0, 'keluar': 0.0, 'sisa': 0.0})
         products = {}
-        for product, eff, qty in ledger:
+        for product, eff, qty, uom in ledger:
+            # Bahan penolong tetap dihitung dalam satuan dasar produk
+            qty = uom._compute_quantity(qty, product.uom_id, round=False)
             products[product.id] = product
             a = agg[product.id]
             a['sisa'] += qty
@@ -256,18 +297,19 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
                 'rows': sorted(by_categ[categ], key=lambda r: r[0]),
             })
 
+        pack_stock = self._aggregate_packs(ledger)
+
         # --- BOX (EXPORT + FUEL) ---
         box_data = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         cont_data = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
         box_weight = {}
-        for pid, a in agg.items():
-            product = products[pid]
+        for product, _uom, sisa in pack_stock:
             categ_name = (product.categ_id.name or '').upper()
             if categ_name not in BOX_CATEGORIES:
                 continue
             if (product.name or '').upper() in BOX_EXCLUDED_NAMES:
                 continue
-            if not a['sisa']:
+            if not sisa:
                 continue
             box_ptav = self._attr_value(product, 'BOX')
             grade_ptav = self._attr_value(product, 'Grade')
@@ -283,9 +325,9 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
                     box_ptav.product_attribute_value_id.weight_per_product_attribute
                     if box_ptav else 0.0) or 0.0
             desain = product.name
-            box_data[box][desain][grade] += a['sisa']
+            box_data[box][desain][grade] += sisa
             if cont_rate:
-                cont_data[box][desain][grade] += a['sisa'] / cont_rate
+                cont_data[box][desain][grade] += sisa / cont_rate
 
         boxes = []
         for box in sorted(box_data, key=lambda b: (box_weight.get(b, 0.0), b)):
@@ -310,19 +352,18 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         side = []
         for label, categ_name in SIDE_SECTIONS:
             rows = []
-            for pid, a in agg.items():
-                product = products[pid]
+            for product, uom, sisa in pack_stock:
                 if (product.categ_id.name or '').upper() != categ_name:
                     continue
                 is_special = (product.name or '').upper() in BOX_EXCLUDED_NAMES
                 if categ_name == 'FUEL' and not is_special:
                     continue  # produk FUEL biasa masuk tabel BOX
-                if not a['sisa']:
+                if not sisa:
                     continue
-                weight = product.uom_id.weight_per_uom_category or 0.0
-                rows.append((product.name, weight, a['sisa'], a['sisa'] * weight))
+                weight = uom.weight_per_uom_category or 0.0
+                rows.append((product.name, weight, sisa, sisa * weight))
             if rows:
-                side.append({'label': label, 'rows': sorted(rows, key=lambda r: r[0])})
+                side.append({'label': label, 'rows': sorted(rows, key=lambda r: (r[0], r[1]))})
 
         return {
             'warehouse': warehouse.name,

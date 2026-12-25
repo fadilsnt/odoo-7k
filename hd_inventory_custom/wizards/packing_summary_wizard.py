@@ -1208,9 +1208,10 @@ class PackingSummaryWizard(models.TransientModel):
                         worksheet1.write(i, 12, '', number_right)
 
                         if is_selected_grade and quantity:
-                            # Grouping: 1 baris per grade. Ungroup: 1 baris per grade + tonase asli.
-                            tonase_key = tonase_asli if self.ungroup_tonase_asli else None
-                            ref = branch_refs.setdefault(wh_name, {}).setdefault(grade_name, {}).setdefault(tonase_key, {
+                            # Grouping: ikut baris tabel utama (grade + tonase PEB).
+                            # Ungroup: 1 baris per grade + tonase asli.
+                            ref_key = tonase_asli if self.ungroup_tonase_asli else weight
+                            ref = branch_refs.setdefault(wh_name, {}).setdefault(grade_name, {}).setdefault(ref_key, {
                                 'qty': 0.0,
                                 'qty_tonase': 0.0,
                                 'tonase_kg': 0.0,
