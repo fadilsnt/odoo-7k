@@ -36,6 +36,7 @@ class AutofitSheet:
         self.merges = []
         self.fixed = {}
         self.max_row = -1
+        self.row_heights = {}
         worksheet.set_default_row(row_height)
 
     def _text_px(self, text, bold):
@@ -86,6 +87,9 @@ class AutofitSheet:
         for c in range(first_col, last_col + 1):
             self.fixed[c] = width
 
+    def set_row_height(self, row, height):
+        self.row_heights[row] = height
+
     def apply(self, min_width=3):
         widths = {c: w for c, w in self.widths.items() if c not in self.fixed}
         for first, last, need in sorted(self.merges, key=lambda m: m[1] - m[0]):
@@ -104,7 +108,7 @@ class AutofitSheet:
         for col, width in self.fixed.items():
             self._ws.set_column(col, col, width)
         for r in range(self.max_row + 1):
-            self._ws.set_row(r, self._row_height)
+            self._ws.set_row(r, self.row_heights.get(r, self._row_height))
 
     def __getattr__(self, name):
         return getattr(self._ws, name)
@@ -131,6 +135,17 @@ class PackingSummaryWizard(models.TransientModel):
         label = re.sub(r'\([^)]*\)', '', label or '')
         label = re.sub(r'\s+', ' ', label).strip()
         return label or '-'
+
+    @staticmethod
+    def _rata_label(grade_name, box_label):
+        """Grade + ukuran box, mis. ('A', 'BOX 8 KG') -> ('A8', 8.0).
+        Aturannya sama dengan tabel RATA-RATA di Laporan Harian."""
+        match = re.search(r'\d+(?:[.,]\d+)?', box_label or '')
+        if not match:
+            return (f"{grade_name} ({box_label})" if box_label else grade_name), 9999.0
+        size = float(match.group().replace(',', '.'))
+        size_str = str(int(size)) if size == int(size) else match.group()
+        return f"{grade_name}{size_str}", size
 
     def _get_period(self, start_date, end_date):
 
@@ -238,6 +253,7 @@ class PackingSummaryWizard(models.TransientModel):
                     MAX(CASE WHEN pa.name->>'id_ID' = 'Grade' THEN pav.name->>'id_ID' END) AS classification,
                     MAX(CASE WHEN pa.name->>'id_ID' = 'Grade' THEN pav.sequence END) AS grade_sequence,
                     MAX(CASE WHEN pa.name->>'id_ID' = 'Grade' THEN pav.id END) AS grade_value_id,
+                    MAX(CASE WHEN UPPER(pa.name->>'id_ID') = 'BOX' THEN pav.name->>'id_ID' END) AS box_attr_name,
                     bm.qty,
                     bm.tonase_asli
 
@@ -303,6 +319,7 @@ class PackingSummaryWizard(models.TransientModel):
                     END AS grade,
                     weight_per_product_attribute,
                     box_label,
+                    box_attr_name,
                     COALESCE(tonase_asli, 0) AS tonase_asli,
                     SUM(qty) AS qty,
                     MIN(
@@ -334,6 +351,7 @@ class PackingSummaryWizard(models.TransientModel):
                     END,
                     weight_per_product_attribute,
                     box_label,
+                    box_attr_name,
                     COALESCE(tonase_asli, 0)
             ),
 
@@ -348,6 +366,7 @@ class PackingSummaryWizard(models.TransientModel):
                     rd.grade_value_id,
                     rd.weight_per_product_attribute,
                     rd.box_label,
+                    rd.box_attr_name,
                     rd.tonase_asli,
                     rd.qty,
                     COALESCE(wot.total_oven, 0) AS total_oven
@@ -362,6 +381,7 @@ class PackingSummaryWizard(models.TransientModel):
                 grade,
                 weight_per_product_attribute,
                 box_label,
+                box_attr_name,
                 tonase_asli,
                 qty,
                 total_oven
@@ -418,6 +438,7 @@ class PackingSummaryWizard(models.TransientModel):
                     'tonase_asli': 0.0 if not ungroup else row['tonase_asli'],
                     'qty': 0,
                     'boxes': {},
+                    'rata_boxes': {},
                 }
                 if not ungroup:
                     item['_tonase_wsum'] = 0.0
@@ -436,6 +457,15 @@ class PackingSummaryWizard(models.TransientModel):
             box_label = self._clean_box_label(row['box_label'])
             box = item['boxes'].setdefault(box_label.upper(), {'label': box_label, 'qty': 0})
             box['qty'] += qty
+
+            rata_label, box_size = self._rata_label(grade, row['box_attr_name'] or row['box_label'])
+            rata = item['rata_boxes'].setdefault(rata_label, {
+                'size': box_size, 'qty': 0.0, 'qty_tonase': 0.0, 'tonase_wsum': 0.0,
+            })
+            rata['qty'] += qty
+            if row['tonase_asli']:
+                rata['qty_tonase'] += qty
+                rata['tonase_wsum'] += qty * float(row['tonase_asli'])
  
         if not ungroup:
             for warehouse_data in result.values():
@@ -843,7 +873,20 @@ class PackingSummaryWizard(models.TransientModel):
             raise ValidationError(_("Field tanggal tidak valid: %s") % date_field)
  
         tz = self.env.user.tz or 'Asia/Jakarta'
-        date_expr = f"(sp.{date_field}::timestamp AT TIME ZONE 'UTC' AT TIME ZONE %(tz)s)::date"
+
+        # Sheet Stock (actual_date)  : semua tipe picking. Hanya Transfer Internal memakai
+        #   actual_date; Penerimaan, Pengiriman, Repack, Opname, dll memakai scheduled_date.
+        # Sheet Dalam Perjalanan     : hanya Transfer Internal, memakai scheduled_date.
+        if date_field == 'actual_date':
+            is_internal = (
+                "spt.code = 'internal' AND sm.repack_line_id IS NULL AND sm.repack_output_id IS NULL "
+                "AND sm.opname_line_id IS NULL AND sm.is_opname IS NOT TRUE")
+            date_col = f"(CASE WHEN {is_internal} THEN sp.actual_date ELSE sp.scheduled_date END)"
+            move_filter = "TRUE"
+        else:
+            date_col = "sp.scheduled_date"
+            move_filter = "spt.code = 'internal' AND sm.repack_line_id IS NULL AND sm.repack_output_id IS NULL"
+        date_expr = f"({date_col}::timestamp AT TIME ZONE 'UTC' AT TIME ZONE %(tz)s)::date"
  
         query = f"""
             WITH wh_loc AS (
@@ -875,7 +918,7 @@ class PackingSummaryWizard(models.TransientModel):
             ),
  
             pm AS (
-                -- Transfer internal yang menembus batas warehouse transit (berbasis stock_move)
+                -- Pergerakan M/K yang menembus batas warehouse transit (berbasis stock_move)
                 SELECT
                     sm.product_id,
                     sm.product_uom AS uom_id,
@@ -885,19 +928,17 @@ class PackingSummaryWizard(models.TransientModel):
                 FROM stock_move sm
                     JOIN stock_picking sp ON sp.id = sm.picking_id
                     JOIN stock_picking_type spt ON spt.id = sp.picking_type_id
-                WHERE spt.code = 'internal'
-                    AND sp.{date_field} IS NOT NULL
+                WHERE {move_filter}
+                    AND {date_col} IS NOT NULL
                     AND sp.state NOT IN ('draft', 'cancel')
                     AND sm.state NOT IN ('draft', 'cancel')
-                    AND sm.repack_line_id IS NULL
-                    AND sm.repack_output_id IS NULL
                     AND sm.product_id IN (SELECT product_id FROM prod)
                     AND (sm.location_id IN (SELECT id FROM wh_loc)) <> (sm.location_dest_id IN (SELECT id FROM wh_loc))
                     AND {date_expr} BETWEEN %(start_date)s AND %(end_date)s
             ),
  
             fc AS (
-                -- Forecast saldo awal: HANYA Transfer Internal (sama dengan M/K), tanggal sesuai date_field
+                -- Saldo awal: aturan tipe picking & tanggal sama dengan M/K
                 SELECT
                     sm.product_id,
                     sm.product_uom AS uom_id,
@@ -907,12 +948,10 @@ class PackingSummaryWizard(models.TransientModel):
                 FROM stock_move sm
                     JOIN stock_picking sp ON sp.id = sm.picking_id
                     JOIN stock_picking_type spt ON spt.id = sp.picking_type_id
-                WHERE spt.code = 'internal'
-                    AND sp.{date_field} IS NOT NULL
+                WHERE {move_filter}
+                    AND {date_col} IS NOT NULL
                     AND sp.state NOT IN ('draft', 'cancel')
                     AND sm.state IN ('waiting', 'confirmed', 'partially_available', 'assigned', 'done')
-                    AND sm.repack_line_id IS NULL
-                    AND sm.repack_output_id IS NULL
                     AND sm.product_id IN (SELECT product_id FROM prod)
                     AND (sm.location_id IN (SELECT id FROM wh_loc)) <> (sm.location_dest_id IN (SELECT id FROM wh_loc))
                     AND {date_expr} < %(start_date)s
@@ -926,7 +965,7 @@ class PackingSummaryWizard(models.TransientModel):
                 GROUP BY 1, product_id, uom_id, day
  
                 UNION ALL
-                -- SALDO AWAL : forecast transfer internal sebelum tanggal awal filter
+                -- SALDO AWAL : pergerakan sebelum tanggal awal filter
                 SELECT 'OPEN', product_id, uom_id, NULL,
                     SUM(CASE WHEN dest IN (SELECT id FROM wh_loc) THEN qty ELSE -qty END)
                 FROM fc
@@ -1208,19 +1247,22 @@ class PackingSummaryWizard(models.TransientModel):
                         worksheet1.write(i, 12, '', number_right)
 
                         if is_selected_grade and quantity:
-                            # Grouping: ikut baris tabel utama (grade + tonase PEB).
-                            # Ungroup: 1 baris per grade + tonase asli.
-                            ref_key = tonase_asli if self.ungroup_tonase_asli else weight
-                            ref = branch_refs.setdefault(wh_name, {}).setdefault(grade_name, {}).setdefault(ref_key, {
-                                'qty': 0.0,
-                                'qty_tonase': 0.0,
-                                'tonase_kg': 0.0,
-                            })
-                            qty_oven = (quantity / total_oven) if total_oven else 0
-                            ref['qty'] += qty_oven
-                            ref['tonase_kg'] += qty_oven * tonase_asli
-                            if tonase_asli:
-                                ref['qty_tonase'] += qty_oven
+                            # 1 baris per grade + ukuran box (A7, A8, AB10).
+                            # Ungroup: dipisah lagi per tonase asli.
+                            for label, rata in item['rata_boxes'].items():
+                                box_tonase = (rata['tonase_wsum'] / rata['qty_tonase']) if rata['qty_tonase'] else 0.0
+                                ref_key = (rata['size'], label, box_tonase if self.ungroup_tonase_asli else 0.0)
+                                ref = branch_refs.setdefault(wh_name, {}).setdefault(grade_name, {}).setdefault(ref_key, {
+                                    'label': label,
+                                    'qty': 0.0,
+                                    'qty_tonase': 0.0,
+                                    'tonase_kg': 0.0,
+                                })
+                                qty_oven = (rata['qty'] / total_oven) if total_oven else 0
+                                ref['qty'] += qty_oven
+                                ref['tonase_kg'] += qty_oven * box_tonase
+                                if box_tonase:
+                                    ref['qty_tonase'] += qty_oven
 
                         i += 1
 
@@ -1288,24 +1330,23 @@ class PackingSummaryWizard(models.TransientModel):
             if branch_refs:
                 branch_rows = []
                 for wh_name, grade_refs in branch_refs.items():
-                    # urutan grade mengikuti tabel utama (sequence attribute)
-                    grade_list = [
-                        (grade_name, [refs[key] for key in sorted(refs, key=lambda k: k or 0)])
-                        for grade_name, refs in grade_refs.items()
-                    ]
-                    all_refs = [ref for _name, refs in grade_list for ref in refs]
+                    # baris detail diurutkan dari TONASE ASLI (KG) terbesar, lintas grade
+                    all_refs = sorted(
+                        (ref for refs in grade_refs.values() for ref in refs.values()),
+                        key=lambda ref: ref['tonase_kg'], reverse=True,
+                    )
                     total_box = sum(ref['qty'] for ref in all_refs)
                     total_tonase = sum(ref['tonase_kg'] for ref in all_refs)
                     branch_rows.append({
                         'warehouse': wh_name,
-                        'grades': grade_list,
+                        'refs': all_refs,
                         'total_box': total_box,
                         'total_tonase': total_tonase,
                         'total_avg': (total_tonase / total_box) if total_box else 0,
                     })
                 
                 branch_rows.sort(
-                    key=lambda r: (r['total_box'], round(r['total_avg'], 1)),
+                    key=lambda r: round(r['total_tonase'], 1),
                     reverse=True,
                 )
 
@@ -1327,21 +1368,25 @@ class PackingSummaryWizard(models.TransientModel):
                 r = h + 2
                 for no, br in enumerate(branch_rows, 1):
                     first_row = r
-                    for grade_name, refs in br['grades']:
-                        if len(refs) > 1:
-                            worksheet1.merge_range(r, 4, r + len(refs) - 1, 4, grade_name, footer_center)
+                    # baris berurutan dengan kode sama (mode Ungroup) digabung
+                    label_row = r
+                    for label, same in groupby(br['refs'], key=lambda x: x['label']):
+                        count = len(list(same))
+                        if count > 1:
+                            worksheet1.merge_range(label_row, 4, label_row + count - 1, 4, label, footer_center)
                         else:
-                            worksheet1.write(r, 4, grade_name, footer_center)
+                            worksheet1.write(label_row, 4, label, footer_center)
+                        label_row += count
 
-                        for ref in refs:
-                            tonase_asli = (ref['tonase_kg'] / ref['qty_tonase']) if ref['qty_tonase'] else 0
-                            avg_value = (ref['tonase_kg'] / ref['qty']) if ref['qty'] else 0
-                            worksheet1.write(r, 5, tonase_asli, decimal_center)
-                            worksheet1.write(r, 6, ref['qty'], number_right)
-                            worksheet1.write(r, 7, ref['tonase_kg'], number_right)
-                            worksheet1.write(r, 8, avg_value, number_right)
-                            worksheet1.merge_range(r, 9, r, 11, '', content_left)
-                            r += 1
+                    for ref in br['refs']:
+                        tonase_asli = (ref['tonase_kg'] / ref['qty_tonase']) if ref['qty_tonase'] else 0
+                        avg_value = (ref['tonase_kg'] / ref['qty']) if ref['qty'] else 0
+                        worksheet1.write(r, 5, tonase_asli, decimal_center)
+                        worksheet1.write(r, 6, ref['qty'], number_right)
+                        worksheet1.write(r, 7, ref['tonase_kg'], number_right)
+                        worksheet1.write(r, 8, avg_value, number_right)
+                        worksheet1.merge_range(r, 9, r, 11, '', content_left)
+                        r += 1
                     last_detail_row = r - 1
 
                     if last_detail_row > first_row:
@@ -1361,6 +1406,10 @@ class PackingSummaryWizard(models.TransientModel):
         elif self.report_type == 'branch':
             FONT_SIZE = 16
             ROW_HEIGHT = 15.75
+            HEADER_ROW_HEIGHT = 48      # baris sub-header, muat 2 baris teks
+            SUMMARY_ROW_HEIGHT = 66     # baris TOTAL BONGKAR & RATA2, muat 3 baris teks
+            GREEN = '#92D050'
+            ORANGE = '#FABF8F'
 
             def fmt(**kw):
                 props = {'valign': 'vcenter', 'font_size': FONT_SIZE}
@@ -1369,7 +1418,8 @@ class PackingSummaryWizard(models.TransientModel):
 
             title_center = fmt(bold=1, align='center')
             title_left = fmt(bold=1, align='left')
-            header_table = fmt(bold=1, align='center', border=1)
+            header_table = fmt(bold=1, align='center', border=1, text_wrap=True)
+            header_green = fmt(bold=1, align='center', border=1, text_wrap=True, bg_color=GREEN)
             content_left = fmt(align='left', border=1)
             content_center = fmt(align='center', border=1)
             decimal_center = fmt(align='center', num_format='#,##0.00;-#,##0.00;"-"', border=1)
@@ -1380,6 +1430,16 @@ class PackingSummaryWizard(models.TransientModel):
             integer_right_bold = fmt(bold=1, align='right', num_format='#,##0;-#,##0;"-"', border=1)
             qty_right = fmt(align='right', num_format='#,##0;-#,##0;"-"', border=1)
             qty_right_bold = fmt(bold=1, align='right', num_format='#,##0;-#,##0;"-"', border=1)
+            # TOTAL per grade & kolom TOTAL PACKING (KG)
+            number_right_green = fmt(align='right', num_format='#,##0.0;-#,##0.0;"-"', border=1, bg_color=GREEN)
+            footer_green = fmt(bold=1, align='center', border=1, bg_color=GREEN)
+            qty_right_green = fmt(bold=1, align='right', num_format='#,##0;-#,##0;"-"', border=1, bg_color=GREEN)
+            number_right_bold_green = fmt(bold=1, align='right', num_format='#,##0.0;-#,##0.0;"-"', border=1, bg_color=GREEN)
+            # blok ringkasan paling bawah
+            summary_label = fmt(bold=1, align='center', border=1, text_wrap=True)
+            summary_qty = fmt(bold=1, align='right', num_format='#,##0;-#,##0;"-"', border=1)
+            rata_label = fmt(bold=1, align='center', border=1, text_wrap=True, bg_color=ORANGE)
+            rata_value = fmt(bold=1, align='right', num_format='#,##0.0;-#,##0.0;"-"', border=1, bg_color=ORANGE)
             sum_rows = lambda rows: [sum(col) for col in zip(*[row['nums'] for row in rows])]
 
             for index, warehouse in enumerate(warehouse_ids.sorted(lambda w: (w.sequence, w.id))):
@@ -1430,10 +1490,11 @@ class PackingSummaryWizard(models.TransientModel):
                             worksheet.write_row(i + 1, col, subs, header_table)
                             col += len(subs)
                         else:
-                            worksheet.merge_range(i, col, i + 1, col, label, header_table)
+                            worksheet.merge_range(i, col, i + 1, col, label, header_green if label == 'TOTAL PACKING (KG)' else header_table)
                             col += 1
                     for col, label in ((col_pct, '(%) TOTAL PACKING'), (col_tonase, 'KG/BOX'), (col_tonase + 1, 'TOTAL PACKING (KG)'), (col_tonase + 2, 'TOTAL PACKING (%)')):
                         worksheet.merge_range(i, col, i + 1, col, label, header_table)
+                    worksheet.set_row_height(i + 1, HEADER_ROW_HEIGHT)
                     i += 2
 
                     for g in block['grades']:
@@ -1442,7 +1503,7 @@ class PackingSummaryWizard(models.TransientModel):
                             worksheet.write(i, 1, row['name'], content_left)
                             worksheet.write(i, 2, row['weight'], decimal_center)
                             for n, value in enumerate(row['nums']):
-                                worksheet.write(i, 3 + n, value, number_right if n == n_nums - 1 else qty_right)
+                                worksheet.write(i, 3 + n, value, number_right_green if n == n_nums - 1 else qty_right)
                             worksheet.write(i, col_tonase, row['tonase'], decimal_center)
                             worksheet.write(i, col_tonase + 1, row['tonase_packing'], number_right)
                             i += 1
@@ -1452,12 +1513,12 @@ class PackingSummaryWizard(models.TransientModel):
                         else:
                             worksheet.write(first_row, 0, g['grade'], content_center)
 
-                        worksheet.merge_range(i, 0, i, 2, 'TOTAL', footer_center)
+                        worksheet.merge_range(i, 0, i, 2, 'TOTAL', footer_green)
                         for n, value in enumerate(sum_rows(g['rows'])):
-                            worksheet.write(i, 3 + n, value, number_right_bold if n == n_nums - 1 else qty_right_bold)
+                            worksheet.write(i, 3 + n, value, number_right_bold_green if n == n_nums - 1 else qty_right_green)
                         g_tonase = sum(row['tonase_packing'] for row in g['rows'])
-                        worksheet.write(i, col_tonase, 'TOTAL', footer_center)
-                        worksheet.write(i, col_tonase + 1, g_tonase, number_right_bold)
+                        worksheet.write(i, col_tonase, 'TOTAL', footer_green)
+                        worksheet.write(i, col_tonase + 1, g_tonase, number_right_bold_green)
                         worksheet.merge_range(first_row, col_pct, i, col_pct, (sum_rows(g['rows'])[-1] / gt_packing * 100) if gt_packing else 0, number_center_bold)
                         worksheet.merge_range(first_row, col_tonase + 2, i, col_tonase + 2, (g_tonase / gt_tonase * 100) if gt_tonase else 0, number_center_bold)
                         i += 1
@@ -1466,7 +1527,7 @@ class PackingSummaryWizard(models.TransientModel):
                     b_tonase = sum(row['tonase_packing'] for row in rows)
                     worksheet.merge_range(i, 0, i, 2, block['footer'], footer_center)
                     for n, value in enumerate(sum_rows(rows)):
-                        worksheet.write(i, 3 + n, value, number_right_bold if n == n_nums - 1 else qty_right_bold)
+                        worksheet.write(i, 3 + n, value, number_right_bold_green if n == n_nums - 1 else qty_right_bold)
                     worksheet.write(i, col_pct, (sum_rows(rows)[-1] / gt_packing * 100) if gt_packing else 0, number_center_bold)
                     worksheet.write(i, col_tonase, 'TOTAL', footer_center)
                     worksheet.write(i, col_tonase + 1, b_tonase, number_right_bold)
@@ -1475,22 +1536,23 @@ class PackingSummaryWizard(models.TransientModel):
 
                 worksheet.merge_range(i, 0, i, 2, 'TOTAL KESELURUHAN', footer_center)
                 for n, value in enumerate(sum_rows(all_rows)):
-                    worksheet.write(i, 3 + n, value, number_right_bold if n == n_nums - 1 else qty_right_bold)
+                    worksheet.write(i, 3 + n, value, number_right_bold_green if n == n_nums - 1 else qty_right_bold)
                 worksheet.write(i, col_pct, 100, number_center_bold)
                 worksheet.write(i, col_tonase, 'TOTAL', footer_center)
                 worksheet.write(i, col_tonase + 1, gt_tonase, number_right_bold)
                 worksheet.write(i, col_tonase + 2, 100, number_center_bold)
                 i += 2
 
-                worksheet.merge_range(i, 0, i, 2, 'TOTAL BONGKAR', footer_center)
-                worksheet.write(i, 3, total_oven, integer_right_bold)
-                worksheet.write(i, 4, 'OVEN', footer_center)
-                worksheet.merge_range(i, col_pct - 3, i, col_pct - 2, 'RATA2 TONASE PEB', footer_center)
-                worksheet.write(i, col_pct - 1, (gt_packing / total_oven) if total_oven else 0, number_right_bold)
-                worksheet.write(i, col_pct, 'KG', footer_center)
-                worksheet.write(i, col_tonase, 'RATA2 TONASE ASLI', footer_center)
-                worksheet.write(i, col_tonase + 1, (gt_tonase / total_oven) if total_oven else 0, number_right_bold)
-                worksheet.write(i, col_tonase + 2, 'KG', footer_center)
+                worksheet.set_row_height(i, SUMMARY_ROW_HEIGHT)
+                worksheet.merge_range(i, 0, i, 2, 'TOTAL BONGKAR', summary_label)
+                worksheet.write(i, 3, total_oven, summary_qty)
+                worksheet.write(i, 4, 'OVEN', summary_label)
+                worksheet.merge_range(i, col_pct - 3, i, col_pct - 2, 'RATA2 TONASE PEB', rata_label)
+                worksheet.write(i, col_pct - 1, (gt_packing / total_oven) if total_oven else 0, rata_value)
+                worksheet.write(i, col_pct, 'KG', rata_label)
+                worksheet.write(i, col_tonase, 'RATA2 TONASE ASLI', rata_label)
+                worksheet.write(i, col_tonase + 1, (gt_tonase / total_oven) if total_oven else 0, rata_value)
+                worksheet.write(i, col_tonase + 2, 'KG', rata_label)
 
                 packing_data = self._get_branch_packing_data_report(self.start_date, self.end_date, warehouse.id)
                 packing_rows = packing_data['rows']
@@ -1520,7 +1582,12 @@ class PackingSummaryWizard(models.TransientModel):
                             worksheet.write(i, 3 + n, value, qty_right)
                         i += 1
 
-                worksheet.set_fixed_width(4, 4 + 2 * len(days) - 1, 8)
+                col_masuk = 4 + 2 * len(days)   # kolom HASIL PACKING
+                worksheet.set_fixed_width(4, col_masuk - 1, 8)
+                worksheet.set_fixed_width(col_masuk, col_masuk + 5, 13)      # TOTAL MASUK & TOTAL KELUAR
+                worksheet.set_fixed_width(col_masuk + 6, col_pct, 15)        # SALDO AKHIR s.d. (%) TOTAL PACKING
+                worksheet.set_fixed_width(col_pct + 1, col_pct + 1, 2)       # jarak ke TONASE REAL
+                worksheet.set_fixed_width(col_tonase, col_tonase + 2, 15)    # TONASE REAL
                 worksheet.apply()
         
         elif self.report_type == 'transit':

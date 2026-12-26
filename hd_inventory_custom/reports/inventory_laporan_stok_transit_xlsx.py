@@ -13,6 +13,7 @@ from .inventory_laporan_hari_pengganti_tonase_base_xlsx import (
     _enable_autofit,
     format_tanggal_indonesia,
 )
+from .inventory_laporan_hari_pengganti_xlsx import KETERANGAN_PREFIXES
 
 _logger = logging.getLogger(__name__)
 
@@ -24,6 +25,8 @@ SIDE_SECTIONS = (('LOKAL', 'LOKAL'), ('SCRAP', 'FUEL'), ('AVALAN', 'AVALAN'))
 # Kategori yang qty-nya dihitung per satuan kemasan transaksi (mis. KRG 20 KG)
 PACK_CATEGORIES = BOX_CATEGORIES + ('LOKAL', 'AVALAN')
 BAHAN_PARENT_CATEGORIES = ('BAHAN PENOLONG', 'BAHAN PACKING')
+# Urutan kategori pada tabel STOK TITIPAN
+TITIPAN_ORDER = ('EXPORT', 'FUEL', 'LOKAL', 'SCRAP', 'AVALAN')
 FONT_SIZE = 16
 RIGHT_COL = 12  # kolom awal blok kanan (tabel stok per box)
 
@@ -93,32 +96,152 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
     def _is_pack_product(product):
         return (product.categ_id.name or '').upper() in PACK_CATEGORIES
 
-    def _aggregate_packs(self, ledger):
-        """Saldo per (produk, satuan kemasan) tanpa konversi ke satuan dasar.
-
-        Transaksi eceran (berat satuan <= 1, mis. KG dari opname) dikonversi
+    def _normalize_packs(self, ledger):
+        """Konversi transaksi eceran (berat satuan <= 1, mis. KG dari opname)
         ke satuan kemasan jika produk hanya punya satu satuan kemasan.
         """
         packs = defaultdict(dict)  # product.id -> {uom.id: uom}
-        for product, _eff, _qty, uom in ledger:
+        for product, _eff, _qty, uom, _partner in ledger:
             if uom.weight_per_uom_category > 1:
                 packs[product.id][uom.id] = uom
 
-        agg = defaultdict(lambda: {'sisa': 0.0})
-        keys = {}
-        for product, eff, qty, uom in ledger:
-            if not self._is_pack_product(product):
-                continue
+        result = []
+        for product, eff, qty, uom, partner in ledger:
             options = list(packs.get(product.id, {}).values())
-            if uom.weight_per_uom_category <= 1 and len(options) == 1:
+            if (self._is_pack_product(product)
+                    and uom.weight_per_uom_category <= 1 and len(options) == 1):
                 qty = uom._compute_quantity(qty, options[0], round=False)
                 uom = options[0]
+            result.append((product, eff, qty, uom, partner))
+        return result
+
+    def _aggregate_packs(self, ledger):
+        """Saldo per (produk, satuan kemasan) tanpa konversi ke satuan dasar."""
+        agg = defaultdict(float)
+        keys = {}
+        for product, _eff, qty, uom, _partner in ledger:
+            if not self._is_pack_product(product):
+                continue
             keys[(product.id, uom.id)] = (product, uom)
-            agg[(product.id, uom.id)]['sisa'] += qty
+            agg[(product.id, uom.id)] += qty
         return [
-            (product, uom, round(agg[key]['sisa'], 4))
+            (product, uom, round(agg[key], 4))
             for key, (product, uom) in keys.items()
         ]
+
+    # ------------------------------------------------------------------
+    # STOK TITIPAN
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _owner_name(warehouse_name):
+        """Nama gudang setelah kata TRANSIT: 'TRANSIT BANJAR' -> 'BANJAR'."""
+        name = ' '.join((warehouse_name or '').upper().split())
+        key = TRANSIT_KEYWORD.upper()
+        if key in name:
+            name = name.split(key, 1)[1].strip(' -_')
+        return name
+
+    def _split_titipan(self, warehouse, ledger):
+        """Pisahkan ledger menjadi stok utama dan titipan per gudang pengirim.
+
+        - Masuk dari gudang lain (namanya beda dengan nama setelah TRANSIT)
+          menjadi titipan gudang tersebut.
+        - Masuk dari gudang sendiri, supplier, opname, repack: stok utama.
+        - Keluar yang dikirim balik ke gudang pemilik titipan mengurangi
+          titipannya dulu. Keluar lainnya mengurangi stok utama dulu, baru
+          titipan (urut abjad) bila stok utama habis.
+        """
+        own_name = self._owner_name(warehouse.name)
+        own, titipan = [], defaultdict(list)
+        # (product, uom) -> {pemilik (None = stok utama): saldo}
+        balance = defaultdict(lambda: defaultdict(float))
+
+        def add(owner, entry):
+            (titipan[owner] if owner else own).append(entry)
+
+        # urut per hari (WIB = UTC+7); dalam hari yang sama, masuk dulu
+        ordered = sorted(
+            self._normalize_packs(ledger),
+            key=lambda e: ((e[1] + timedelta(hours=7)).date(), e[2] < 0, e[1]))
+        for product, eff, qty, uom, partner in ordered:
+            if not self._is_pack_product(product):
+                own.append((product, eff, qty, uom, partner))
+                continue
+            pools = balance[(product.id, uom.id)]
+            other = partner if partner and partner != own_name else None
+            if qty >= 0:
+                pools[other] += qty
+                add(other, (product, eff, qty, uom, partner))
+                continue
+
+            need = -qty
+            order = [other] if other in pools else []
+            order += [None] + sorted(o for o in pools if o and o != other)
+            for owner in order:
+                take = min(need, max(pools.get(owner, 0.0), 0.0))
+                if take > 0:
+                    pools[owner] -= take
+                    add(owner, (product, eff, -take, uom, partner))
+                    need -= take
+            if need > 1e-6:  # keluar melebihi stok tercatat: tetap di stok utama
+                pools[None] -= need
+                add(None, (product, eff, -need, uom, partner))
+        return own, titipan
+
+    def _titipan_category(self, product):
+        if (product.name or '').upper() in BOX_EXCLUDED_NAMES:
+            return 'SCRAP'
+        return (product.categ_id.name or '').upper()
+
+    def _pack_weight(self, product, uom):
+        """EXPORT: berat dari atribut produk; selain itu berat satuan kemasan."""
+        if (product.categ_id.name or '').upper() == 'EXPORT':
+            weights = [
+                ptav.product_attribute_value_id.weight_per_product_attribute or 0.0
+                for ptav in product.product_template_attribute_value_ids
+            ]
+            weight = max(weights, default=0.0)
+            if weight not in (0.0, 1.0):
+                return weight
+        return uom.weight_per_uom_category or 0.0
+
+    def _titipan_rows(self, pack_stock):
+        rows = []
+        for product, uom, sisa in pack_stock:
+            category = self._titipan_category(product)
+            if not sisa or category not in TITIPAN_ORDER:
+                continue
+            design = product.name or ''
+            grade = self._grade_of(product) if category == 'EXPORT' else None
+            if grade and grade.upper() not in design.upper().split():
+                design = f"{design} {grade}"
+            cont_ptav = self._attr_value(product, 'CONT')
+            try:
+                cont_rate = float(cont_ptav.name) if cont_ptav and cont_ptav.name else 0.0
+            except ValueError:
+                cont_rate = 0.0
+            weight = self._pack_weight(product, uom)
+            box_ptav = self._attr_value(product, 'BOX')
+            rows.append({
+                'category': category,
+                'design': design,
+                'variant': box_ptav.name if box_ptav else uom.name,
+                'weight': weight,
+                'qty': sisa,
+                'total': sisa * weight,
+                'cont': sisa / cont_rate if cont_rate else 0.0,
+            })
+
+        # nama kembar (beda box/satuan) diberi keterangan box agar bisa dibedakan
+        count = defaultdict(int)
+        for row in rows:
+            count[(row['category'], row['design'])] += 1
+        for row in rows:
+            if count[(row['category'], row['design'])] > 1:
+                row['design'] = f"{row['design']} ({row['variant']})"
+        rows.sort(key=lambda r: (
+            TITIPAN_ORDER.index(r['category']), r['design'].upper(), r['weight']))
+        return rows
 
     # ------------------------------------------------------------------
     # Aturan tanggal stok
@@ -178,7 +301,9 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
                     continue
                 qty = move.quantity if move.state == 'done' else move.product_uom_qty
                 # qty tetap dalam satuan transaksi (move.product_uom)
-                ledger.append((move.product_id, eff, sign * qty, move.product_uom))
+                other = move.location_id if sign > 0 else move.location_dest_id
+                partner = self._owner_name(other.warehouse_id.name or '')
+                ledger.append((move.product_id, eff, sign * qty, move.product_uom, partner))
         return ledger
 
     # ------------------------------------------------------------------
@@ -265,7 +390,7 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         # --- agregasi per produk ---
         agg = defaultdict(lambda: {'awal': 0.0, 'terima': 0.0, 'keluar': 0.0, 'sisa': 0.0})
         products = {}
-        for product, eff, qty, uom in ledger:
+        for product, eff, qty, uom, _partner in ledger:
             # Bahan penolong tetap dihitung dalam satuan dasar produk
             qty = uom._compute_quantity(qty, product.uom_id, round=False)
             products[product.id] = product
@@ -297,7 +422,14 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
                 'rows': sorted(by_categ[categ], key=lambda r: r[0]),
             })
 
-        pack_stock = self._aggregate_packs(ledger)
+        # stok utama dipisah dari stok titipan gudang lain
+        own_ledger, titipan_ledger = self._split_titipan(warehouse, ledger)
+        pack_stock = self._aggregate_packs(own_ledger)
+        titipan = []
+        for owner in sorted(titipan_ledger):
+            rows = self._titipan_rows(self._aggregate_packs(titipan_ledger[owner]))
+            if rows:
+                titipan.append({'owner': owner, 'rows': rows})
 
         # --- BOX (EXPORT + FUEL) ---
         box_data = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
@@ -371,6 +503,10 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
             'bahan': bahan,
             'boxes': boxes,
             'side': side,
+            'titipan': titipan,
+            'keterangan': self.env[
+                'report.hd_inventory_custom.hari_pengganti_xlsx'
+            ]._get_keterangan(warehouse, start_utc, end_utc, use_actual_date=True),
         }
 
     # ------------------------------------------------------------------
@@ -378,7 +514,8 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
     # ------------------------------------------------------------------
     def _render_sheet(self, workbook, sheet, data, date_label):
         fmt = self._make_formats(workbook)
-        autofit = _enable_autofit(sheet, font_size=FONT_SIZE)
+        autofit = _enable_autofit(
+            sheet, font_size=FONT_SIZE, skip_prefixes=KETERANGAN_PREFIXES)
         sheet.set_default_row(15.75)
 
         sheet.merge_range(
@@ -523,6 +660,35 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         sheet.write(r + 1, col0 + 1, cont_grand or "-", fmt['cont_total'])
         r += 3
 
+        # ============ KANAN : STOK TITIPAN per gudang pengirim ============
+        if data['titipan']:
+            sheet.merge_range(r, col0, r, col0 + 4, "STOK TITIPAN", fmt['label'])
+            r += 1
+        for section in data['titipan']:
+            sheet.merge_range(r, col0, r, col0 + 4, f"STOCK {section['owner']}", fmt['titipan'])
+            r += 1
+            for i, title in enumerate(("DESIGN", "BERAT", "QTY", "TOTAL", "CONT")):
+                sheet.write(r, col0 + i, title, fmt['header'])
+            r += 1
+            total_all = cont_all = 0.0
+            for item in section['rows']:
+                sheet.write(r, col0, item['design'], fmt['text_left'])
+                sheet.write(r, col0 + 1, item['weight'] or "-", fmt['float'])
+                sheet.write(r, col0 + 2, item['qty'], fmt['num'])
+                sheet.write(r, col0 + 3, item['total'] or "-", fmt['num'])
+                sheet.write(r, col0 + 4, item['cont'] or "-", fmt['num2_bold'])
+                total_all += item['total']
+                cont_all += item['cont']
+                r += 1
+            sheet.write(r, col0 + 3, total_all or "-", fmt['num_bold'])
+            sheet.write(r, col0 + 4, cont_all or "-", fmt['cont_total'])
+            r += 2
+
+        # ============ KANAN : KETERANGAN TEKS ============
+        r = self.env[
+            'report.hd_inventory_custom.hari_pengganti_xlsx'
+        ]._write_keterangan(workbook, sheet, r, col0, data['keterangan'])
+
         for rr in range(0, max(left_end, r) + 5):
             sheet.set_row(rr, 15.75)
         autofit()
@@ -540,6 +706,7 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
             'num2': f({'border': 1, 'align': 'right', 'valign': 'vcenter', 'num_format': '#,##0.00'}),
             'num2_bold': f({'border': 1, 'bold': True, 'align': 'right', 'valign': 'vcenter', 'num_format': '#,##0.00'}),
             'float': f({'border': 1, 'align': 'right', 'valign': 'vcenter', 'num_format': '#,##0.0'}),
+            'titipan': f({'bold': True, 'align': 'center', 'valign': 'vcenter', 'font_color': '#FF0000'}),
             'cont_total': f({'border': 1, 'bold': True, 'align': 'right', 'valign': 'vcenter',
                              'num_format': '#,##0.00', 'bg_color': '#FABF8F'}),
         }

@@ -1,4 +1,5 @@
 from odoo import models
+from odoo.exceptions import ValidationError
 from datetime import datetime, time, date, timedelta
 from itertools import groupby
 from collections import defaultdict
@@ -639,8 +640,15 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
             else:
                 sheet.merge_range(0, date_start_col, 0, last_col, f"TANGGAL : {date_today}", fmt_label)
 
-            # ================= HEADER ROW 1 =================
-            header_row = 1
+            # ================= URUTAN OVEN =================
+            oven_no_row = 1
+            sheet.write(oven_no_row, 0, "", fmt_header)
+            for index in range(total_oven):
+                col = 1 + (index * 2)
+                sheet.merge_range(oven_no_row, col, oven_no_row, col + 1, index + 1, fmt_header)
+
+            # ================= HEADER ROW PACKING =================
+            header_row = 2
             col = 0
             sheet.write(header_row, col, "PACKING", fmt_header_packing)
             col += 1
@@ -650,12 +658,12 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
 
             # ================= RATA-RATA / KOTAK =================
             MAX_RATA_ROWS = 6
+            rata_last_row = 0
             if grade_names:
                 rata_col_label = grade_col_start
                 rata_col_value = grade_col_start + 1
-                rata_col_kotak = grade_col_start + 2
     
-                rata_top = header_row - 1
+                rata_top = 0
     
                 def _box_sort(label):
                     m = re.search(r'\d+(?:[.,]\d+)?', label or "")
@@ -726,12 +734,9 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                     base_oven_count = total_oven or 1
     
                 sheet.merge_range(rata_top, rata_col_label, rata_top, rata_col_value, "RATA - RATA", avg_header)
-                if is_kotak:
-                    sheet.write(rata_top, rata_col_kotak, "KOTAK", avg_header)
     
                 rata_row = rata_top + 1
                 avg_values = []
-                kotak_values = []
     
                 for label, entry in rata_rows:
                     sheet.write(rata_row, rata_col_label, label, avg_content)
@@ -746,27 +751,22 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                         else:
                             sheet.write(rata_row, rata_col_value, "-", avg_number)
     
-                        if is_kotak:
-                            if entry["kotak"]:
-                                kotak_val = round(entry["kotak"] / oven_count, 2)
-                                sheet.write(rata_row, rata_col_kotak, kotak_val, avg_number)
-                                kotak_values.append(kotak_val)
-                            else:
-                                sheet.write(rata_row, rata_col_kotak, "-", avg_number)
+                        if is_kotak and entry["kotak"]:
+                            kotak_val = round(entry["kotak"] / oven_count, 2)
+                            rata_row += 1
+                            sheet.write(rata_row, rata_col_label, f"{label} (KOTAK)", avg_content)
+                            sheet.write(rata_row, rata_col_value, kotak_val, avg_number)
+                            avg_values.append(kotak_val)
                     else:
                         sheet.write(rata_row, rata_col_value, "-", avg_number)
-                        if is_kotak:
-                            sheet.write(rata_row, rata_col_kotak, "-", avg_number)
-    
+
                     rata_row += 1
-    
+
                 total_avg = round(sum(avg_values), 2) if avg_values else 0.0
-                total_kotak = round(sum(kotak_values), 2) if kotak_values else 0.0
-    
+
                 sheet.write(rata_row, rata_col_label, "TOTAL RATA-RATA", avg_total)
                 sheet.write(rata_row, rata_col_value, total_avg if total_avg else "-", avg_total)
-                if is_kotak:
-                    sheet.write(rata_row, rata_col_kotak, total_kotak if total_kotak else "-", avg_total)
+                rata_last_row = rata_row
 
             # ================= MAP DATA =================
             data_map = {}
@@ -882,6 +882,8 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
 
             # ================= WRITE DATA (GRADE) =================
             grade_start_row = row
+            # Turunkan tabel PRODUK bila tabel RATA-RATA (dengan baris KOTAK) terlalu panjang
+            rata_shift = max(0, rata_last_row - (grade_start_row - 2))
 
             for grade in sorted(data_map.keys(), key=grade_sort_key):
                 oven_data = data_map[grade]
@@ -980,7 +982,7 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
             col = 1
 
             if not oven_list:
-                grade_row = grade_start_row
+                grade_row = grade_start_row + rata_shift
 
             for oven in oven_list:
                 total = 0.0
@@ -994,13 +996,13 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
                 col += 2
 
                 # ================= TOTAL PER GRADE DI KANAN =================
-                grade_row_header = grade_start_row - 1
+                grade_row_header = grade_start_row - 1 + rata_shift
                 sheet.write(grade_row_header, grade_col_start, "PRODUK", fmt_header)
                 sheet.write(grade_row_header, grade_col_start + 1, "QTY", fmt_header)
                 sheet.write(grade_row_header, grade_col_start + 2, "TOTAL (KG)", fmt_header)
                 sheet.write(grade_row_header, grade_col_start + 3, "GRADE", fmt_header)
 
-                grade_row = grade_start_row
+                grade_row = grade_start_row + rata_shift
                 for grade in sorted(data_map.keys(), key=grade_sort_key):
                     product_qty = {}
                     product_qty_raw = {}  # <-- tambahan
@@ -1132,7 +1134,7 @@ class InventoryLaporanHariPenggantiTonase(models.AbstractModel):
             # sheet.set_column(grade_col_start + 3, grade_col_start + 3, 15)  # GRADE
 
             # ================= JENIS ROW =================
-            jenis_row = grade_row + 1
+            jenis_row = grade_row + 1 - rata_shift
 
             sheet.write(jenis_row, 0, "JENIS", fmt_header)
 

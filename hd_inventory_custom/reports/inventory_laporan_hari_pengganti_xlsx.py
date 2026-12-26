@@ -3,12 +3,29 @@ from datetime import datetime, time, date, timedelta
 from itertools import groupby
 from collections import defaultdict
 from odoo.exceptions import ValidationError
+from odoo.tools import html2plaintext
 import re
 import json
 import logging
 import pytz
 
 _logger = logging.getLogger(__name__)
+
+# Keterangan teks di bawah laporan (Laporan Export & Stok Gudang Transit)
+KETERANGAN_COLORS = {
+    'BONGKAR': '#C55A11',      # repack : orange
+    'MENJADI': '#C55A11',
+    'PENGIRIMAN': '#FF0000',   # merah
+    'INTERNAL': '#FF0000',
+    'OPNAME': '#2F5597',       # biru
+    'CATATAN': '#548235',      # hijau
+}
+KETERANGAN_PREFIXES = tuple(f'{label} = ' for label in KETERANGAN_COLORS)
+KETERANGAN_CATEGORIES = (
+    'EXPORT', 'FUEL', 'LOKAL', 'SCRAP', 'AVALAN',
+    'BAHAN PENOLONG', 'BAHAN PACKING',
+)
+KETERANGAN_STATES = ('waiting', 'confirmed', 'assigned', 'done')
 
 from xlsxwriter.utility import cell_autofit_width
 
@@ -453,13 +470,13 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
         names = [(row[0] or "").strip() for row in self.env.cr.fetchall()]
         return {name: index for index, name in enumerate(names)}
 
-    def _get_repack_data(self, report_date, warehouse_id=None):
-        if isinstance(report_date, str):
-            report_date = datetime.strptime(report_date, "%Y-%m-%d").date()
-        elif isinstance(report_date, datetime):
-            report_date = report_date.date()
-
-        params = {'report_date': report_date}
+    def _get_repack_data(self, start_utc, end_utc, warehouse_id=None):
+        params = {
+            'start_utc': start_utc,
+            'end_utc': end_utc,
+            'states': list(KETERANGAN_STATES),
+            'categories': list(KETERANGAN_CATEGORIES),
+        }
 
         warehouse_filter = ""
         if warehouse_id:
@@ -499,8 +516,16 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                     )
 
                 WHERE
-                    sp.scheduled_date::date = %(report_date)s
-                    AND sp.state IN ('confirmed', 'assigned', 'done')
+                    sp.scheduled_date BETWEEN %(start_utc)s AND %(end_utc)s
+                    AND sp.state = ANY(%(states)s)
+                    AND EXISTS (
+                        SELECT 1
+                        FROM product_category c
+                        JOIN product_category parent
+                            ON c.parent_path LIKE parent.parent_path || '%%'
+                        WHERE c.id = pt_a.categ_id
+                            AND UPPER(TRIM(parent.name)) = ANY(%(categories)s)
+                    )
                     {warehouse_filter}
 
                 GROUP BY COALESCE(pt_a.name->>'id_ID', pt_a.name->>'en_US'), g.grade, g.grade_sequence, uu.name->>'id_ID'
@@ -539,15 +564,23 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                     )
 
                 WHERE
-                    sp.scheduled_date::date = %(report_date)s
-                    AND sp.state IN ('confirmed', 'assigned', 'done')
+                    sp.scheduled_date BETWEEN %(start_utc)s AND %(end_utc)s
+                    AND sp.state = ANY(%(states)s)
+                    AND EXISTS (
+                        SELECT 1
+                        FROM product_category c
+                        JOIN product_category parent
+                            ON c.parent_path LIKE parent.parent_path || '%%'
+                        WHERE c.id = pt_b.categ_id
+                            AND UPPER(TRIM(parent.name)) = ANY(%(categories)s)
+                    )
                     {warehouse_filter}
 
                 GROUP BY COALESCE(pt_b.name->>'id_ID', pt_b.name->>'en_US'), g.grade, g.grade_sequence, uu.name->>'id_ID'
             )
 
             SELECT
-                'BONGKAR : ' || COALESCE(
+                'BONGKAR = ' || COALESCE(
                     (
                         SELECT string_agg(
                             (CASE
@@ -564,7 +597,7 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                     '-'
                 ) AS bongkar,
 
-                'MENJADI : ' || COALESCE(
+                'MENJADI = ' || COALESCE(
                     (
                         SELECT string_agg(
                             (CASE
@@ -584,6 +617,148 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
 
         self.env.cr.execute(query, params)
         return self.env.cr.fetchall()
+
+    # ------------------------------------------------------------------
+    # KETERANGAN TEKS
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_keterangan_product(product):
+        if (product.name or '').strip().upper() == 'SCRAP':
+            return True
+        categ = product.categ_id
+        while categ:
+            if (categ.name or '').strip().upper() in KETERANGAN_CATEGORIES:
+                return True
+            categ = categ.parent_id
+        return False
+
+    @staticmethod
+    def _keterangan_label(product):
+        name = (product.name or '').strip()
+        for ptav in product.product_template_attribute_value_ids:
+            if (ptav.attribute_id.name or '').upper() == 'GRADE':
+                grade = (ptav.name or '').strip()
+                if grade and grade.upper() != name.upper():
+                    return f"{name} {grade}"
+        return name
+
+    @staticmethod
+    def _keterangan_qty(qty):
+        qty = round(qty, 2)
+        return str(int(qty)) if qty == int(qty) else str(qty)
+
+    def _get_keterangan(self, warehouse, start_utc, end_utc, use_actual_date=False):
+        """Baris keterangan [(label, teks)] 1 gudang pada rentang tanggal.
+
+        use_actual_date: Transfer Internal difilter memakai actual_date
+        (aturan Stok Gudang Transit), selain itu scheduled_date.
+        """
+        lines = []
+
+        repack = self._get_repack_data(start_utc, end_utc, warehouse.id)
+        for text in (repack[0] if repack else ()):
+            label, value = text.split(' = ', 1)
+            if value != '-':
+                lines.append((label, text))
+
+        wh_locs = set(self.env['stock.location'].search(
+            [('id', 'child_of', warehouse.view_location_id.id)]).ids)
+        date_domain = [
+            '&', ('scheduled_date', '>=', start_utc), ('scheduled_date', '<=', end_utc),
+        ]
+        if use_actual_date:
+            date_domain = ['|'] + date_domain + [
+                '&', ('actual_date', '>=', start_utc), ('actual_date', '<=', end_utc),
+            ]
+        pickings = self.env['stock.picking'].search(
+            [('state', 'in', KETERANGAN_STATES)] + date_domain, order='id')
+
+        shipped = {'PENGIRIMAN': defaultdict(float), 'INTERNAL': defaultdict(float)}
+        opname = []
+        notes = []
+
+        for picking in pickings:
+            code = picking.picking_type_id.code
+            scheduled = picking.scheduled_date
+            in_scheduled = bool(scheduled) and start_utc <= scheduled <= end_utc
+
+            move_date = scheduled
+            if use_actual_date and code == 'internal':
+                move_date = picking.actual_date
+            in_move_date = bool(move_date) and start_utc <= move_date <= end_utc
+
+            touches_wh = (
+                picking.picking_type_id.warehouse_id == warehouse
+                or picking.location_id.id in wh_locs
+                or picking.location_dest_id.id in wh_locs
+            )
+
+            # Pengiriman & Transfer Internal: barang keluar dari gudang ini
+            if in_move_date and code in ('outgoing', 'internal'):
+                label = 'PENGIRIMAN' if code == 'outgoing' else 'INTERNAL'
+                for move in picking.move_ids:
+                    if (move.state == 'cancel' or move.is_consume
+                            or move.is_opname or move.opname_line_id
+                            or move.repack_line_id or move.repack_output_id):
+                        continue
+                    if move.location_id.id not in wh_locs:
+                        continue
+                    if code == 'internal' and move.location_dest_id.id in wh_locs:
+                        continue
+                    if not self._is_keterangan_product(move.product_id):
+                        continue
+                    qty = move.quantity if move.state == 'done' else move.product_uom_qty
+                    key = (self._keterangan_label(move.product_id),
+                           move.product_uom.name or '')
+                    shipped[label][key] += qty
+
+            if not touches_wh:
+                continue
+
+            # Opname: hanya baris yang qty-nya berubah
+            if in_scheduled:
+                for line in picking.opname_line_ids:
+                    if (not line.selisih
+                            or not self._is_keterangan_product(line.product_id)):
+                        continue
+                    uom = line.product_uom_id.name or ''
+                    opname.append(
+                        f"{self._keterangan_label(line.product_id)} : "
+                        f"{self._keterangan_qty(line.stock_qty)} {uom} KE "
+                        f"{self._keterangan_qty(line.opname_qty)} {uom}")
+
+            # Catatan: field note pada picking
+            note_date = (use_actual_date and code == 'internal'
+                         and picking.actual_date) or scheduled
+            if picking.note and note_date and start_utc <= note_date <= end_utc:
+                note = ' '.join(html2plaintext(picking.note).split())
+                if note and note not in notes:
+                    notes.append(note)
+
+        for label, items in shipped.items():
+            parts = [
+                f"{name} : {self._keterangan_qty(qty)} {uom}".strip()
+                for (name, uom), qty in sorted(items.items()) if qty
+            ]
+            if parts:
+                lines.append((label, f"{label} = {', '.join(parts)}"))
+        if opname:
+            lines.append(('OPNAME', f"OPNAME = {', '.join(opname)}"))
+        if notes:
+            lines.append(('CATATAN', f"CATATAN = {', '.join(notes)}"))
+        return lines
+
+    @staticmethod
+    def _write_keterangan(workbook, sheet, row, col, lines):
+        formats = {}
+        for label, text in lines:
+            color = KETERANGAN_COLORS[label]
+            if color not in formats:
+                formats[color] = workbook.add_format(
+                    {'align': 'left', 'valign': 'vcenter', 'font_color': color})
+            sheet.write_string(row, col, text, formats[color])
+            row += 1
+        return row
 
     def generate_xlsx_report(self, workbook, data, wizard):
         report_date = data.get('date')
@@ -610,7 +785,6 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
 
         date_today = format_tanggal_indonesia(report_date)
         data_report = self._get_data_xlsx_report(report_date, warehouse.id if warehouse else None)
-        repack_data = self._get_repack_data(report_date, warehouse.id if warehouse else None)
         grade_order = self._get_grade_order()
 
         def grade_sort_key(classification):
@@ -624,8 +798,6 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
         before_date = before_local.astimezone(pytz.UTC).replace(tzinfo=None)
         current_min_date = current_min_local.astimezone(pytz.UTC).replace(tzinfo=None)
         current_max_date = current_max_local.astimezone(pytz.UTC).replace(tzinfo=None)
-
-        _logger.info("Repack Data %s", repack_data)
 
         FONT_SIZE = 16
         _orig_add_format = workbook.add_format
@@ -660,7 +832,6 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             fmt_total_center = workbook.add_format({'border': 1, 'bold': True, 'align': 'center', 'valign': 'vcenter'})
             fmt_grade_total = workbook.add_format({'border': 1, 'align': 'right', 'valign': 'vcenter'})
             fmt_grade = workbook.add_format({'border': 1, 'align': 'left', 'valign': 'vcenter', 'bold': True})
-            fmt_repack = workbook.add_format({'align': 'left', 'valign': 'vcenter'})
 
             # FORMAT TABLE AVERAGE
             avg_header = workbook.add_format({'bold': True, 'align': 'center', 'valign': 'vcenter'})
@@ -668,7 +839,7 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             avg_number = workbook.add_format({'align': 'center', 'valign': 'vcenter'})
             avg_total = workbook.add_format({'bold': True, 'align': 'center', 'valign': 'vcenter', 'bg_color': '#FABF8F'})
 
-            autofit = _enable_autofit(sheet, font_size=FONT_SIZE, skip_prefixes=("BONGKAR:", "MENJADI:"))
+            autofit = _enable_autofit(sheet, font_size=FONT_SIZE, skip_prefixes=KETERANGAN_PREFIXES)
             sheet.set_default_row(15.75)
             
             # ================= OVEN LIST =================
@@ -695,8 +866,15 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             else:
                 sheet.merge_range(0, date_start_col, 0, last_col, f"TANGGAL : {date_today}", fmt_label)
 
-            # ================= HEADER ROW 1 =================
-            header_row = 1
+            # ================= URUTAN OVEN =================
+            oven_no_row = 1
+            sheet.write(oven_no_row, 0, "", fmt_header)
+            for index in range(total_oven):
+                col = 1 + (index * 2)
+                sheet.merge_range(oven_no_row, col, oven_no_row, col + 1, index + 1, fmt_header)
+
+            # ================= HEADER ROW PACKING =================
+            header_row = 2
             col = 0
             sheet.write(header_row, col, "PACKING", fmt_header_packing)
             col += 1
@@ -706,12 +884,12 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             
             # ================= RATA-RATA / KOTAK =================
             MAX_RATA_ROWS = 6
+            rata_last_row = 0
             if grade_names:
                 rata_col_label = grade_col_start
                 rata_col_value = grade_col_start + 1
-                rata_col_kotak = grade_col_start + 2
  
-                rata_top = header_row - 1
+                rata_top = 0
  
                 def _box_sort(label):
                     m = re.search(r'\d+(?:[.,]\d+)?', label or "")
@@ -782,12 +960,9 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                     base_oven_count = total_oven or 1
  
                 sheet.merge_range(rata_top, rata_col_label, rata_top, rata_col_value, "RATA - RATA", avg_header)
-                if is_kotak:
-                    sheet.write(rata_top, rata_col_kotak, "KOTAK", avg_header)
  
                 rata_row = rata_top + 1
                 avg_values = []
-                kotak_values = []
  
                 for label, entry in rata_rows:
                     sheet.write(rata_row, rata_col_label, label, avg_content)
@@ -802,27 +977,22 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
                         else:
                             sheet.write(rata_row, rata_col_value, "-", avg_number)
  
-                        if is_kotak:
-                            if entry["kotak"]:
-                                kotak_val = round(entry["kotak"] / oven_count, 2)
-                                sheet.write(rata_row, rata_col_kotak, kotak_val, avg_number)
-                                kotak_values.append(kotak_val)
-                            else:
-                                sheet.write(rata_row, rata_col_kotak, "-", avg_number)
+                        if is_kotak and entry["kotak"]:
+                            kotak_val = round(entry["kotak"] / oven_count, 2)
+                            rata_row += 1
+                            sheet.write(rata_row, rata_col_label, f"{label} (KOTAK)", avg_content)
+                            sheet.write(rata_row, rata_col_value, kotak_val, avg_number)
+                            avg_values.append(kotak_val)
                     else:
                         sheet.write(rata_row, rata_col_value, "-", avg_number)
-                        if is_kotak:
-                            sheet.write(rata_row, rata_col_kotak, "-", avg_number)
- 
+
                     rata_row += 1
- 
+
                 total_avg = round(sum(avg_values), 2) if avg_values else 0.0
-                total_kotak = round(sum(kotak_values), 2) if kotak_values else 0.0
- 
+
                 sheet.write(rata_row, rata_col_label, "TOTAL RATA-RATA", avg_total)
                 sheet.write(rata_row, rata_col_value, total_avg if total_avg else "-", avg_total)
-                if is_kotak:
-                    sheet.write(rata_row, rata_col_kotak, total_kotak if total_kotak else "-", avg_total)
+                rata_last_row = rata_row
 
             # ================= MAP DATA =================
             data_map = {}
@@ -937,6 +1107,8 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
 
             # ================= WRITE DATA (GRADE) =================
             grade_start_row = row
+            # Turunkan tabel PRODUK bila tabel RATA-RATA (dengan baris KOTAK) terlalu panjang
+            rata_shift = max(0, rata_last_row - (grade_start_row - 2))
 
             for grade in sorted(data_map.keys(), key=grade_sort_key):
                 oven_data = data_map[grade]
@@ -1036,7 +1208,7 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
 
             if not oven_list:
                 grade_col_start = last_col + 1
-                grade_row = grade_start_row
+                grade_row = grade_start_row + rata_shift
 
             for oven in oven_list:
                 total = 0.0
@@ -1051,13 +1223,13 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
 
                 # ================= TOTAL PER GRADE DI KANAN =================
                 grade_col_start = last_col + 1
-                grade_row_header = grade_start_row - 1
+                grade_row_header = grade_start_row - 1 + rata_shift
                 sheet.write(grade_row_header, grade_col_start, "PRODUK", fmt_header)
                 sheet.write(grade_row_header, grade_col_start + 1, "QTY", fmt_header)
                 sheet.write(grade_row_header, grade_col_start + 2, "TOTAL (KG)", fmt_header)
                 sheet.write(grade_row_header, grade_col_start + 3, "GRADE", fmt_header)
 
-                grade_row = grade_start_row
+                grade_row = grade_start_row + rata_shift
                 for grade in sorted(data_map.keys(), key=grade_sort_key):
                     product_qty = {}
                     product_qty_raw = {}  # <-- tambahan
@@ -1192,7 +1364,7 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             # sheet.set_column(grade_col_start + 3, grade_col_start + 3, 15)  # GRADE
 
             # ================= JENIS ROW =================
-            jenis_row = grade_row + 1
+            jenis_row = grade_row + 1 - rata_shift
 
             sheet.write(jenis_row, 0, "JENIS", fmt_header)
 
@@ -1619,18 +1791,19 @@ class InventoryLaporanHariPenggantiXlsx(models.AbstractModel):
             side_row += 3
 
             # ---------------------------------------------------------
-            # 6. REPACK (BONGKAR / MENJADI)
+            # 6. KETERANGAN (REPACK, PENGIRIMAN, INTERNAL, OPNAME, CATATAN)
             # ---------------------------------------------------------
-            if repack_data:
-                bongkar, menjadi = repack_data[0]
-
-                if bongkar != "BONGKAR : -":
-                    sheet.write(side_row, side_col, bongkar, fmt_repack)
-                    side_row += 1
-
-                if menjadi != "MENJADI : -":
-                    sheet.write(side_row, side_col, menjadi, fmt_repack)
-                    side_row += 1
+            sheet_wh = warehouse or self.env['stock.warehouse'].search(
+                [('name', '=', warehouse_name)], limit=1)
+            if sheet_wh:
+                # rentang sama dengan tabel di atas (scheduled_date::date)
+                day = date_local.date()
+                side_row = self._write_keterangan(
+                    workbook, sheet, side_row, side_col,
+                    self._get_keterangan(
+                        sheet_wh,
+                        datetime.combine(day, time.min),
+                        datetime.combine(day, time.max)))
 
             # tinggi baris mengikuti sisi yang paling panjang
             elf_row = max(elf_row, side_row)
