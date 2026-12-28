@@ -18,6 +18,8 @@ from .inventory_laporan_hari_pengganti_xlsx import KETERANGAN_PREFIXES
 _logger = logging.getLogger(__name__)
 
 TRANSIT_KEYWORD = 'transit'
+# Kata yang diabaikan saat mencocokkan nama gudang: 'GUDANG BANJAR' = 'BANJAR'
+GENERIC_WAREHOUSE_WORDS = {TRANSIT_KEYWORD.upper(), 'GUDANG', 'CABANG'}
 MOVE_STATES = ['waiting', 'confirmed', 'partially_available', 'assigned', 'done']
 BOX_CATEGORIES = ('EXPORT', 'FUEL')
 BOX_EXCLUDED_NAMES = ('SCRAP', 'FUEL JUMBO BAG')
@@ -134,17 +136,35 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
     # ------------------------------------------------------------------
     @staticmethod
     def _owner_name(warehouse_name):
-        """Nama gudang setelah kata TRANSIT: 'TRANSIT BANJAR' -> 'BANJAR'."""
-        name = ' '.join((warehouse_name or '').upper().split())
-        key = TRANSIT_KEYWORD.upper()
-        if key in name:
-            name = name.split(key, 1)[1].strip(' -_')
-        return name
+        """Nama cabang pemilik gudang:
+        'TRANSIT BANJAR', 'GUDANG BANJAR', 'BANJAR' -> 'BANJAR'.
+        """
+        words = re.split(r'[\s\-_]+', (warehouse_name or '').upper())
+        return ' '.join(
+            w for w in words if w and w not in GENERIC_WAREHOUSE_WORDS)
+
+    def _partner_name(self, move, sign):
+        """Cabang lawan transaksi. Hanya Transfer Internal yang bisa menjadi
+        titipan; tipe operasi lain mengembalikan '' (stok utama).
+        """
+        if not self._is_internal_transfer(move):
+            return ''
+        if sign > 0:
+            warehouse = move.location_id.warehouse_id
+            if not warehouse:
+                # dikirim lewat lokasi perantara (tanpa gudang): telusuri
+                # move asal, lalu gudang pemilik Tipe Operasi
+                warehouse = (move.move_orig_ids.location_id.warehouse_id[:1]
+                             or move.picking_id.picking_type_id.warehouse_id)
+        else:
+            warehouse = (move.location_dest_id.warehouse_id
+                         or move.move_dest_ids.location_dest_id.warehouse_id[:1])
+        return self._owner_name(warehouse.name)
 
     def _split_titipan(self, warehouse, ledger):
         """Pisahkan ledger menjadi stok utama dan titipan per gudang pengirim.
 
-        - Masuk dari gudang lain (namanya beda dengan nama setelah TRANSIT)
+        - Transfer Internal masuk dari gudang lain (namanya beda dengan nama setelah TRANSIT)
           menjadi titipan gudang tersebut.
         - Masuk dari gudang sendiri, supplier, opname, repack: stok utama.
         - Keluar yang dikirim balik ke gudang pemilik titipan mengurangi
@@ -301,8 +321,7 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
                     continue
                 qty = move.quantity if move.state == 'done' else move.product_uom_qty
                 # qty tetap dalam satuan transaksi (move.product_uom)
-                other = move.location_id if sign > 0 else move.location_dest_id
-                partner = self._owner_name(other.warehouse_id.name or '')
+                partner = self._partner_name(move, sign)
                 ledger.append((move.product_id, eff, sign * qty, move.product_uom, partner))
         return ledger
 
