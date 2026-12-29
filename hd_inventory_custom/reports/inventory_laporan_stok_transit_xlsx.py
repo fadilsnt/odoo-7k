@@ -52,7 +52,9 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
     def _get_transit_warehouses(self, warehouse_id):
         Warehouse = self.env['stock.warehouse']
         if warehouse_id:
-            warehouse = Warehouse.browse(warehouse_id)
+            warehouse = Warehouse.search([('id', '=', warehouse_id)])
+            if not warehouse:
+                raise UserError("Anda tidak memiliki akses ke gudang ini.")
             if not self._is_transit(warehouse):
                 raise UserError(
                     "Report Type 'Stok Gudang Transit' hanya untuk gudang yang "
@@ -99,9 +101,6 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         return (product.categ_id.name or '').upper() in PACK_CATEGORIES
 
     def _normalize_packs(self, ledger):
-        """Konversi transaksi eceran (berat satuan <= 1, mis. KG dari opname)
-        ke satuan kemasan jika produk hanya punya satu satuan kemasan.
-        """
         packs = defaultdict(dict)  # product.id -> {uom.id: uom}
         for product, _eff, _qty, uom, _partner in ledger:
             if uom.weight_per_uom_category > 1:
@@ -118,7 +117,6 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         return result
 
     def _aggregate_packs(self, ledger):
-        """Saldo per (produk, satuan kemasan) tanpa konversi ke satuan dasar."""
         agg = defaultdict(float)
         keys = {}
         for product, _eff, qty, uom, _partner in ledger:
@@ -136,17 +134,11 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
     # ------------------------------------------------------------------
     @staticmethod
     def _owner_name(warehouse_name):
-        """Nama cabang pemilik gudang:
-        'TRANSIT BANJAR', 'GUDANG BANJAR', 'BANJAR' -> 'BANJAR'.
-        """
         words = re.split(r'[\s\-_]+', (warehouse_name or '').upper())
         return ' '.join(
             w for w in words if w and w not in GENERIC_WAREHOUSE_WORDS)
 
     def _partner_name(self, move, sign):
-        """Cabang lawan transaksi. Hanya Transfer Internal yang bisa menjadi
-        titipan; tipe operasi lain mengembalikan '' (stok utama).
-        """
         if not self._is_internal_transfer(move):
             return ''
         if sign > 0:
@@ -162,15 +154,6 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         return self._owner_name(warehouse.name)
 
     def _split_titipan(self, warehouse, ledger):
-        """Pisahkan ledger menjadi stok utama dan titipan per gudang pengirim.
-
-        - Transfer Internal masuk dari gudang lain (namanya beda dengan nama setelah TRANSIT)
-          menjadi titipan gudang tersebut.
-        - Masuk dari gudang sendiri, supplier, opname, repack: stok utama.
-        - Keluar yang dikirim balik ke gudang pemilik titipan mengurangi
-          titipannya dulu. Keluar lainnya mengurangi stok utama dulu, baru
-          titipan (urut abjad) bila stok utama habis.
-        """
         own_name = self._owner_name(warehouse.name)
         own, titipan = [], defaultdict(list)
         # (product, uom) -> {pemilik (None = stok utama): saldo}
@@ -214,7 +197,6 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         return (product.categ_id.name or '').upper()
 
     def _pack_weight(self, product, uom):
-        """EXPORT: berat dari atribut produk; selain itu berat satuan kemasan."""
         if (product.categ_id.name or '').upper() == 'EXPORT':
             weights = [
                 ptav.product_attribute_value_id.weight_per_product_attribute or 0.0
@@ -281,7 +263,6 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
         )
 
     def _effective_date(self, move):
-        """Tanggal move dihitung ke stok; False = belum masuk/keluar."""
         if not move.picking_id:
             return move.date
         if self._is_internal_transfer(move):
@@ -298,6 +279,7 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
 
         # Pra-filter saja; tanggal yang dipakai ditentukan _effective_date()
         base_domain = [
+            ('company_id', '=', warehouse.company_id.id),
             ('state', 'in', MOVE_STATES),
             '|', '|',
             ('picking_id.actual_date', '<=', end_utc),
@@ -334,6 +316,7 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
             [('id', 'child_of', warehouse.view_location_id.id)]).ids
 
         moves = Move.search([
+            ('company_id', '=', warehouse.company_id.id),
             ('state', 'in', MOVE_STATES),
             ('picking_id', '!=', False),
             ('picking_id.scheduled_date', '<=', end_utc),
@@ -753,7 +736,11 @@ class InventoryLaporanStokTransitXlsx(models.AbstractModel):
 
         workbook.add_format = _add_format
 
-        for warehouse in warehouses:
+        # Akses gudang sudah diperiksa di _get_transit_warehouses(). Datanya
+        # dibaca dengan sudo karena mutasi dari/ke gudang tersebut melibatkan
+        # gudang lawan (mis. SEMARANG) yang belum tentu boleh diakses user.
+        report = self.sudo()
+        for warehouse in warehouses.sudo():
             sheet = workbook.add_worksheet(re.sub(r'[\[\]\:\*\?\/\\]', '-', warehouse.name)[:31])
-            sheet_data = self._build_data(warehouse, start_utc, end_utc, tz)
-            self._render_sheet(workbook, sheet, sheet_data, date_label)
+            sheet_data = report._build_data(warehouse, start_utc, end_utc, tz)
+            report._render_sheet(workbook, sheet, sheet_data, date_label)
